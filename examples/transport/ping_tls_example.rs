@@ -67,12 +67,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut server = ServerTLS::new(tls_stream);
 
         // Short read_header timeout to demonstrate ping effectiveness
-        server.set_timeout_config(TimeoutConfig {
-            read_header: Duration::from_millis(500),
-            ..Default::default()
-        });
+        server
+            .set_timeout_config(TimeoutConfig {
+                read_header: Duration::from_millis(500),
+                ..Default::default()
+            })
+            .unwrap();
 
-        while let Some((command, data_size)) = server.read_command().await.unwrap() {
+        loop {
+            let (command, data_size) = match server.read_command().await {
+                Ok(Some(pair)) => pair,
+                // A ping (command = 0) was auto-ACKed inside read_command.
+                // Ok(None) means "keep serving this connection", NOT "stop".
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("[server] read_command error: {e}");
+                    break;
+                }
+            };
             eprintln!("[server] Got command={}, data_size={}", command, data_size);
 
             let mut data = Vec::new();

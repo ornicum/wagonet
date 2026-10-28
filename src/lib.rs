@@ -39,7 +39,7 @@
 //!         }),
 //!         ..Default::default()
 //!     });
-//!     
+//!
 //!     let response = client.handle_message(1, b"hello").await?;
 //!     println!("Response: {:?}", response);
 //!     Ok(())
@@ -158,8 +158,9 @@ pub mod transport;
 pub use timeout_config::{
     DEFAULT_CONNECT_RETRY_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEP_ALIVE_INTERVAL,
     DEFAULT_KEEP_ALIVE_TIME, DEFAULT_MAX_CONNECT_RETRIES, DEFAULT_PING_INTERVAL,
-    DEFAULT_READ_DATA_TIMEOUT, DEFAULT_READ_HEADER_TIMEOUT, DEFAULT_WRITE_TIMEOUT, KeepAliveConfig,
-    PING_CLAMP_HALVE_DIVISOR, PING_CLAMP_HALVE_THRESHOLD, PING_CLAMP_SUBTRACTION, TimeoutConfig,
+    DEFAULT_READ_ACK_TIMEOUT, DEFAULT_READ_DATA_TIMEOUT, DEFAULT_READ_HEADER_TIMEOUT,
+    DEFAULT_WRITE_TIMEOUT, KeepAliveConfig, PING_CLAMP_HALVE_DIVISOR, PING_CLAMP_HALVE_THRESHOLD,
+    PING_CLAMP_SUBTRACTION, TimeoutConfig,
 };
 
 pub use client_tl::ClientTL;

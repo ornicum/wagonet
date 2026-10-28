@@ -24,14 +24,6 @@ use crate::timeout_config::TimeoutConfig;
 /// ⚠️ **Plain TCP is unencrypted.** All commands, payloads, and statuses are transmitted
 /// in the clear. Use `ServerTLS` (TLS mode) for confidentiality and integrity on
 /// untrusted networks.
-///
-/// Processes incoming requests using the custom binary protocol:
-/// - Reads command header (command + data_size)
-/// - Receives request data
-/// - Sends response header + optional response data
-///
-/// Created per-connection from a split `TcpStream` (reader/writer halves).
-/// Does not manage the connection lifecycle - the caller handles `accept()` and spawning.
 #[derive(Debug)]
 pub struct ServerTL {
     reader: OwnedReadHalf,
@@ -82,9 +74,16 @@ impl ServerTL {
         Ok(())
     }
 
-    /// Set timeout configuration (read_header, read_data, write).
-    pub fn set_timeout_config(&mut self, timeout_config: TimeoutConfig) {
+    /// Set timeout configuration (read_header, read_ack, read_data, write).
+    ///
+    /// Returns `Error::Config` when [`TimeoutConfig::validate_server`] rejects
+    /// the configuration, in which case the previous configuration stays in
+    /// effect. The client-only `ping_interval < read_header` invariant is not
+    /// enforced here: a server never sends pings, it only replies to them.
+    pub fn set_timeout_config(&mut self, timeout_config: TimeoutConfig) -> Result<()> {
+        timeout_config.validate_server()?;
         self.timeout_config = timeout_config;
+        Ok(())
     }
 
     /// Read a command header from the client.
@@ -171,24 +170,30 @@ impl ServerTL {
         Ok(())
     }
 
-    async fn receive_response_header(&mut self, is_default: bool) -> Result<ResponseHeader> {
+    /// Receive the client's 1-byte ACK that gates the response payload.
+    ///
+    /// Uses the dedicated `read_ack` deadline (5 s by default) rather than
+    /// `read_header`: the ACK carries no payload and is emitted by the client as
+    /// soon as it has validated the declared size, so a peer that withholds it
+    /// must not be able to occupy this task for the full `read_header` window.
+    async fn receive_ack_header(&mut self, is_default: bool) -> Result<ResponseHeader> {
         let result_buf_len = ResponseHeader::encoded_len(is_default, true);
         self.buffer.resize(result_buf_len, 0);
 
         match tokio::time::timeout(
-            self.timeout_config.read_header,
+            self.timeout_config.read_ack,
             self.reader.read_exact(&mut self.buffer),
         )
         .await
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                warn!("Receiving response header error: {e}");
+                warn!("Receiving ACK error: {e}");
                 return Err(e.into());
             }
             Err(_) => {
-                warn!("Response header receive timeout");
-                return Err("Timeout waiting for response header".into());
+                warn!("ACK receive timeout");
+                return Err("Timeout waiting for client ACK".into());
             }
         }
 
@@ -239,6 +244,25 @@ impl ServerTL {
     /// Send response to the client.
     /// Sends response header (status + data_size), waits for client ACK,
     /// then sends optional payload data.
+    ///
+    /// # Protocol contract (ACK)
+    ///
+    /// The response is delivered in lock-step with the client:
+    ///
+    /// 1. Server sends the response header (`status` + `data_size`).
+    /// 2. Client validates `data_size` against its own buffer limit and
+    ///    replies with a 1-byte ACK header (`status = 1` = ready to receive,
+    ///    any other status = reject).
+    /// 3. Only after a positive ACK does the server send the payload.
+    ///
+    /// The ACK is a **mandatory** part of the wagonet wire protocol: it is
+    /// the receiver-side flow-control gate that prevents a sender from
+    /// streaming an oversized or unwanted payload to an unprepared peer.
+    /// Non-wagonet clients MUST implement this ACK step; otherwise the server
+    /// blocks until the ACK deadline expires and the connection is dropped.
+    /// That deadline is [`TimeoutConfig::read_ack`] (5 s by default) and is
+    /// deliberately shorter than `read_header`, because a withheld ACK is a
+    /// protocol violation rather than a slow payload.
     pub async fn send_data(&mut self, status: u8, buf: Option<&[u8]>) -> Result<()> {
         let data_size = if let Some(buf) = buf { buf.len() } else { 0 };
         // The frame size is defined by the answer mode, not by the payload
@@ -253,7 +277,7 @@ impl ServerTL {
             self.timeout_config.write,
         )
         .await?;
-        let res_header = self.receive_response_header(true).await?;
+        let res_header = self.receive_ack_header(true).await?;
         if res_header.status != 1 {
             return Err("Receiving response status is not OK".into());
         }
@@ -318,10 +342,12 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, writer) = stream.into_split();
             let mut server = ServerTL::new(reader, writer);
-            server.set_timeout_config(TimeoutConfig {
-                read_header: Duration::from_millis(500),
-                ..Default::default()
-            });
+            server
+                .set_timeout_config(TimeoutConfig {
+                    read_header: Duration::from_millis(500),
+                    ..Default::default()
+                })
+                .unwrap();
 
             let result = server.read_command().await.unwrap();
             assert!(result.is_none(), "Ping should return None");
@@ -352,10 +378,12 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, writer) = stream.into_split();
             let mut server = ServerTL::new(reader, writer);
-            server.set_timeout_config(TimeoutConfig {
-                read_header: Duration::from_millis(500),
-                ..Default::default()
-            });
+            server
+                .set_timeout_config(TimeoutConfig {
+                    read_header: Duration::from_millis(500),
+                    ..Default::default()
+                })
+                .unwrap();
 
             let result = server.read_command().await.unwrap();
             assert!(result.is_some(), "Regular command should return Some");
@@ -415,6 +443,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_tl_send_data_ack_timeout_uses_read_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, writer) = stream.into_split();
+            let mut server = ServerTL::new(reader, writer);
+            // `read_header` stays large; only `read_ack` is short. If the ACK
+            // wait still used `read_header`, this would block for 30 s.
+            server
+                .set_timeout_config(TimeoutConfig {
+                    read_header: Duration::from_secs(30),
+                    read_ack: Duration::from_millis(200),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let (cmd, sz) = server.read_command().await.unwrap().unwrap();
+            assert_eq!(cmd, 42);
+            let _data = server.receive_data(sz).await.unwrap();
+
+            let started = Instant::now();
+            let err = server.send_data(1, Some(b"OK")).await.unwrap_err();
+            let elapsed = started.elapsed();
+
+            let msg = err.to_string();
+            assert!(msg.contains("ACK"), "unexpected error: {msg}");
+            // Bounded by read_ack (200 ms), not by read_header (30 s).
+            assert!(elapsed >= Duration::from_millis(200));
+            assert!(elapsed < Duration::from_secs(5));
+        });
+
+        let mut client_stream = TcpStream::connect(addr).await.unwrap();
+        let request_header = RequestHeader::new(42, 5);
+        let mut buf = Vec::new();
+        request_header.encode(&mut buf).unwrap();
+        client_stream.write_all(&buf).await.unwrap();
+        client_stream.flush().await.unwrap();
+
+        // Request ACK emitted by read_command.
+        let mut request_ack = [0u8; 1];
+        client_stream.read_exact(&mut request_ack).await.unwrap();
+        assert_eq!(request_ack[0], 1);
+
+        client_stream.write_all(b"hello").await.unwrap();
+        client_stream.flush().await.unwrap();
+
+        // Read the response header but deliberately withhold the response ACK:
+        // the behaviour of a peer that does not implement the ACK lock-step.
+        // The stream is kept open (not dropped) so the server hits the timeout
+        // rather than an EOF.
+        let mut resp_header_buf = [0u8; 5];
+        client_stream
+            .read_exact(&mut resp_header_buf)
+            .await
+            .unwrap();
+
+        server_handle.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn server_tl_ping_invalid_data_size() {
         use crate::protocol_structs::Command;
         use crate::request_header::RequestHeader;
@@ -428,10 +518,12 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, writer) = stream.into_split();
             let mut server = ServerTL::new(reader, writer);
-            server.set_timeout_config(TimeoutConfig {
-                read_header: Duration::from_millis(500),
-                ..Default::default()
-            });
+            server
+                .set_timeout_config(TimeoutConfig {
+                    read_header: Duration::from_millis(500),
+                    ..Default::default()
+                })
+                .unwrap();
 
             // Ping with data_size > 0 should return error
             let result = server.read_command().await;
@@ -479,10 +571,12 @@ mod tests {
         }
 
         let mut server = ServerTL::new(server_reader, server_writer);
-        server.set_timeout_config(TimeoutConfig {
-            ping_write: Duration::from_millis(200),
-            ..Default::default()
-        });
+        server
+            .set_timeout_config(TimeoutConfig {
+                ping_write: Duration::from_millis(200),
+                ..Default::default()
+            })
+            .unwrap();
 
         // Send ping header (command=0, data_size=0) to the server
         let ping_header = RequestHeader::new(Command::Ping.into(), 0);
@@ -523,5 +617,60 @@ mod tests {
         // Values <= 0 reset to the default limit.
         assert!(server.set_max_buffer_size(0).is_ok());
         assert_eq!(server.max_buffer_size, DEFAULT_MAX_BUFFER_SIZE);
+    }
+    #[tokio::test]
+    async fn server_tl_set_timeout_config_rejects_invalid() {
+        use crate::timeout_config::{DEFAULT_READ_ACK_TIMEOUT, DEFAULT_READ_HEADER_TIMEOUT};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+
+        // Keep the peer end open so the accepted stream stays usable.
+        let _peer = TcpStream::connect(addr).await.unwrap();
+        let stream = accept.await.unwrap();
+        let (reader, writer) = stream.into_split();
+        let mut server = ServerTL::new(reader, writer);
+
+        // A zero read_ack can never succeed: it must be rejected, not stored.
+        let err = server
+            .set_timeout_config(TimeoutConfig {
+                read_ack: Duration::ZERO,
+                ..Default::default()
+            })
+            .unwrap_err();
+        match err {
+            Error::Config(msg) => assert!(msg.contains("read_ack")),
+            _ => panic!("expected Error::Config for read_ack = 0"),
+        }
+
+        // The default configuration survived the rejection.
+        assert_eq!(server.timeout_config.read_ack, DEFAULT_READ_ACK_TIMEOUT);
+        assert_eq!(
+            server.timeout_config.read_header,
+            DEFAULT_READ_HEADER_TIMEOUT
+        );
+
+        // Regression: a strict read_header is legitimate server-side even though
+        // it is far below the default ping_interval — the server never pings.
+        server
+            .set_timeout_config(TimeoutConfig {
+                read_header: Duration::from_millis(500),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            server.timeout_config.read_header,
+            Duration::from_millis(500)
+        );
+
+        // A valid configuration is accepted and stored.
+        server
+            .set_timeout_config(TimeoutConfig {
+                read_ack: Duration::from_secs(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(server.timeout_config.read_ack, Duration::from_secs(2));
     }
 }

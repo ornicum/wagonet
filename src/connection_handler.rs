@@ -9,6 +9,7 @@ use crate::protocol_command_handler::ProtocolCommandHandler;
 use crate::protocol_handler::ProtocolHandler;
 use crate::server_tl::ServerTL;
 use crate::server_tls::ServerTLS;
+use crate::timeout_config::TimeoutConfig;
 use crate::transport::Transport;
 
 pub struct ConnectionHandler {
@@ -16,6 +17,7 @@ pub struct ConnectionHandler {
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     peer: SocketAddr,
     max_buffer_size: usize,
+    timeout_config: TimeoutConfig,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -24,6 +26,7 @@ impl ConnectionHandler {
         stream: TcpStream,
         peer: SocketAddr,
         max_buffer_size: usize,
+        timeout_config: TimeoutConfig,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Self {
         Self {
@@ -31,6 +34,7 @@ impl ConnectionHandler {
             tls_acceptor: None,
             peer,
             max_buffer_size,
+            timeout_config,
             shutdown_rx,
         }
     }
@@ -50,6 +54,7 @@ impl ConnectionHandler {
                 Ok(tls_stream) => {
                     let mut tls = ServerTLS::new(tls_stream);
                     tls.set_max_buffer_size(self.max_buffer_size)?;
+                    tls.set_timeout_config(self.timeout_config.clone())?;
                     Box::new(tls)
                 }
                 Err(e) => {
@@ -61,6 +66,7 @@ impl ConnectionHandler {
             let (reader, writer) = stream.into_split();
             let mut tl = ServerTL::new(reader, writer);
             tl.set_max_buffer_size(self.max_buffer_size)?;
+            tl.set_timeout_config(self.timeout_config.clone())?;
             info!("Run protocol handler for {}", self.peer);
             Box::new(tl)
         };

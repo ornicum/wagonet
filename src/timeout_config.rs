@@ -6,6 +6,8 @@ use crate::{Error, Result};
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default timeout for reading response/request header.
 pub const DEFAULT_READ_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default timeout for reading the 1-byte ACK frame that gates every payload.
+pub const DEFAULT_READ_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout for reading response/request data payload.
 pub const DEFAULT_READ_DATA_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default timeout for writing data.
@@ -32,6 +34,16 @@ pub const PING_CLAMP_HALVE_DIVISOR: u32 = 2;
 pub struct TimeoutConfig {
     pub connect: Duration,
     pub read_header: Duration,
+    /// Timeout for reading the 1-byte ACK frame a peer must return before a
+    /// payload is streamed.
+    ///
+    /// The ACK is a mandatory step of the wire protocol and is produced by the
+    /// receiver as soon as it has validated the declared `data_size`, so this
+    /// window is deliberately much shorter than `read_header`: a peer that
+    /// withholds the ACK would otherwise tie up the task for the whole
+    /// `read_header` duration. Raise it only for very high-latency links.
+    /// Default: 5 seconds.
+    pub read_ack: Duration,
     pub read_data: Duration,
     pub write: Duration,
     pub keep_alive: Option<KeepAliveConfig>,
@@ -66,6 +78,7 @@ impl Default for TimeoutConfig {
         Self {
             connect: DEFAULT_CONNECT_TIMEOUT,
             read_header: DEFAULT_READ_HEADER_TIMEOUT,
+            read_ack: DEFAULT_READ_ACK_TIMEOUT,
             read_data: DEFAULT_READ_DATA_TIMEOUT,
             write: DEFAULT_WRITE_TIMEOUT,
             keep_alive: None,
@@ -77,17 +90,18 @@ impl Default for TimeoutConfig {
 }
 
 impl TimeoutConfig {
-    /// Validate that ping_interval < read_header.
-    /// Returns an error if the invariant is violated.
+    /// Validate a configuration intended for the **client** side.
+    ///
+    /// Returns `Error::Config` when any deadline checked by
+    /// [`TimeoutConfig::validate_server`] is zero, when `connect_total` is zero
+    /// (the connect retry loop would have no budget), or when
+    /// `ping_interval >= read_header` — pings would then be unable to keep the
+    /// connection alive inside the peer's header-read window.
     pub fn validate(&self) -> Result<()> {
+        self.validate_server()?;
         if self.connect_total == Duration::ZERO {
             return Err(Error::Config(
                 "connect_total must be greater than zero".to_string(),
-            ));
-        }
-        if self.ping_write == Duration::ZERO {
-            return Err(Error::Config(
-                "ping_write must be greater than zero".to_string(),
             ));
         }
         if self.ping_interval >= self.read_header {
@@ -96,6 +110,32 @@ impl TimeoutConfig {
                 Pings may not prevent server-side connection timeout.",
                 self.ping_interval, self.read_header
             )));
+        }
+        Ok(())
+    }
+
+    /// Validate a configuration intended for the **server** side.
+    ///
+    /// A server never initiates pings — it only replies to them, using
+    /// `ping_write` — and it never dials out, so `ping_interval`, `connect` and
+    /// `connect_total` are unused server-side. The `ping_interval < read_header`
+    /// invariant is therefore a client concern and is deliberately **not**
+    /// enforced here: enforcing it would make a legitimately strict server
+    /// (`read_header` of a few hundred milliseconds) impossible to configure
+    /// without also setting a `ping_interval` the server never reads.
+    ///
+    /// Returns `Error::Config` when `ping_write` or `read_ack` is zero, because a
+    /// zero deadline can never succeed.
+    pub fn validate_server(&self) -> Result<()> {
+        if self.ping_write == Duration::ZERO {
+            return Err(Error::Config(
+                "ping_write must be greater than zero".to_string(),
+            ));
+        }
+        if self.read_ack == Duration::ZERO {
+            return Err(Error::Config(
+                "read_ack must be greater than zero".to_string(),
+            ));
         }
         Ok(())
     }
@@ -160,6 +200,26 @@ mod tests {
     }
 
     #[test]
+    fn default_read_ack_is_shorter_than_read_header() {
+        let config = TimeoutConfig::default();
+        assert_eq!(config.read_ack, DEFAULT_READ_ACK_TIMEOUT);
+        assert_eq!(config.read_ack, Duration::from_secs(5));
+        // The whole point of a dedicated ACK deadline: a peer withholding the
+        // ACK must not occupy the task for the full read_header window.
+        assert!(config.read_ack < config.read_header);
+    }
+
+    #[test]
+    fn validate_returns_error_when_read_ack_is_zero() {
+        let config = TimeoutConfig {
+            read_ack: Duration::ZERO,
+            ..Default::default()
+        };
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("read_ack"));
+    }
+
+    #[test]
     fn validate_returns_ok_when_valid() {
         let config = TimeoutConfig::default();
         let result = config.validate();
@@ -193,5 +253,48 @@ mod tests {
         };
         let result = config.validate();
         assert!(result.is_err());
+    }
+    #[test]
+    fn validate_server_allows_strict_read_header() {
+        // Regression: a strict server-side read_header must not be rejected just
+        // because the default ping_interval (30 s) exceeds it. The server never
+        // sends pings, so that invariant does not apply to it.
+        let config = TimeoutConfig {
+            read_header: Duration::from_millis(500),
+            ..Default::default()
+        };
+        assert!(config.validate_server().is_ok());
+        // The same config is still invalid for a client, which does send pings.
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validate_server_ignores_client_only_connect_total() {
+        let config = TimeoutConfig {
+            connect_total: Duration::ZERO,
+            ..Default::default()
+        };
+        assert!(config.validate_server().is_ok());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validate_server_rejects_zero_ping_write() {
+        let config = TimeoutConfig {
+            ping_write: Duration::ZERO,
+            ..Default::default()
+        };
+        let err = config.validate_server().unwrap_err();
+        assert!(err.to_string().contains("ping_write"));
+    }
+
+    #[test]
+    fn validate_server_rejects_zero_read_ack() {
+        let config = TimeoutConfig {
+            read_ack: Duration::ZERO,
+            ..Default::default()
+        };
+        let err = config.validate_server().unwrap_err();
+        assert!(err.to_string().contains("read_ack"));
     }
 }

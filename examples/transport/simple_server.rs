@@ -18,7 +18,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (rd, wr) = stream.into_split();
         let mut server = ServerTL::new(rd, wr);
 
-        while let Some((cmd, size)) = server.read_command().await? {
+        loop {
+            let (cmd, size) = match server.read_command().await? {
+                Some(pair) => pair,
+                // A ping was auto-ACKed inside read_command; keep serving.
+                None => continue,
+            };
             println!("Received command: {}, data size: {}", cmd, size);
 
             let data = match server.receive_data(size).await {

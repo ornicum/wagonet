@@ -68,10 +68,30 @@ pub struct ClientTL {
     command_has_answer: bool,
     buffer: Vec<u8>,
     max_buffer_size: usize,
-    pub timeout_config: TimeoutConfig,
+    timeout_config: TimeoutConfig,
     keep_alive: bool,
     /// Ping state for background keep-alive task.
     ping_state: Arc<PingState>,
+}
+
+impl Clone for ClientTL {
+    /// Cloning shares the same underlying connection and ping task with the
+    /// original (both are `Arc`-based), so a `ClientTL` can be cheaply shared
+    /// across tasks. Concurrent requests from clones are serialized by the
+    /// internal in-flight lock. The scratch buffer is *not* shared: each clone
+    /// starts with an empty buffer and reserves capacity on first use.
+    fn clone(&self) -> Self {
+        Self {
+            address: self.address.clone(),
+            stream: Arc::clone(&self.stream),
+            command_has_answer: self.command_has_answer,
+            buffer: Vec::new(),
+            max_buffer_size: self.max_buffer_size,
+            timeout_config: self.timeout_config.clone(),
+            keep_alive: self.keep_alive,
+            ping_state: Arc::clone(&self.ping_state),
+        }
+    }
 }
 
 impl ClientTL {
@@ -174,6 +194,16 @@ impl ClientTL {
         *timeout_arc.lock().await = config.clone();
         self.timeout_config = config;
         Ok(())
+    }
+
+    /// Current timeout configuration.
+    ///
+    /// The configuration is private; use
+    /// [`set_timeout_config`](Self::set_timeout_config) to change it, which
+    /// validates the `ping_interval < read_header` invariant.
+    #[must_use]
+    pub fn timeout_config(&self) -> &TimeoutConfig {
+        &self.timeout_config
     }
 
     /// Explicitly establish a TCP connection with retry logic.
@@ -324,14 +354,14 @@ impl ClientTL {
         stream: &mut TcpStream,
         is_default: bool,
         command_has_answer: bool,
-        read_header_timeout: Duration,
+        read_timeout: Duration,
         max_buffer_size: usize,
         buffer: &mut Vec<u8>,
     ) -> Result<ResponseHeader> {
         let result_buf_size = ResponseHeader::encoded_len(is_default, command_has_answer);
         buffer.resize(result_buf_size, 0);
 
-        match tokio::time::timeout(read_header_timeout, stream.read_exact(buffer)).await {
+        match tokio::time::timeout(read_timeout, stream.read_exact(buffer)).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 warn!("Receiving response header error: {e}");
@@ -367,11 +397,14 @@ impl ClientTL {
             buffer,
         )
         .await?;
+        // Wait for the server's request ACK. The server emits it inside
+        // `read_command` before any application code runs, so this uses the
+        // short `read_ack` deadline instead of `read_header`.
         let ack_header = Self::receive_response_header_locked(
             stream,
             true,
             command_has_answer,
-            timeout_config.read_header,
+            timeout_config.read_ack,
             max_buffer_size,
             buffer,
         )
@@ -612,6 +645,45 @@ mod tests {
         assert_eq!(client.max_buffer_size, DEFAULT_MAX_BUFFER_SIZE);
     }
 
+    #[tokio::test]
+    async fn send_message_ack_timeout_uses_read_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Mock server: reads the request header, then withholds the request ACK
+        // (a peer that does not implement the ACK lock-step).
+        let server_handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_hdr = [0u8; 8];
+            stream.read_exact(&mut req_hdr).await.unwrap();
+            // Hold the connection open without answering.
+            sleep(Duration::from_secs(30)).await;
+        });
+
+        let mut client = ClientTL::new(addr.to_string());
+        client
+            .set_timeout_config(TimeoutConfig {
+                // `read_header` stays large; only `read_ack` is short. If the
+                // ACK wait still used `read_header`, this would block for 30 s.
+                read_header: Duration::from_secs(30),
+                read_ack: Duration::from_millis(200),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let err = client.handle_message(42, b"hello").await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert_matches!(err, Error::Timeout(_));
+        // Bounded by read_ack (200 ms), not by read_header (30 s).
+        assert!(elapsed >= Duration::from_millis(200));
+        assert!(elapsed < Duration::from_secs(5));
+
+        server_handle.abort();
+    }
+
     #[test]
     fn no_answer_guard_restores_flag_on_drop() {
         let mut client = ClientTL::new("127.0.0.1:0".to_string());
@@ -704,10 +776,12 @@ mod tests {
 
                 let (reader, writer) = stream.into_split();
                 let mut server = ServerTL::new(reader, writer);
-                server.set_timeout_config(TimeoutConfig {
-                    read_header: Duration::from_secs(10),
-                    ..Default::default()
-                });
+                server
+                    .set_timeout_config(TimeoutConfig {
+                        read_header: Duration::from_secs(10),
+                        ..Default::default()
+                    })
+                    .unwrap();
 
                 loop {
                     match server.read_command().await {

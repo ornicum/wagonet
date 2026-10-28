@@ -184,10 +184,12 @@ async fn keep_alive_cycle_true_false_true() -> Result<(), Box<dyn Error + Send +
         async move {
             let (reader, writer) = stream.into_split();
             let mut server = ServerTL::new(reader, writer);
-            server.set_timeout_config(wagonet::TimeoutConfig {
-                read_header: Duration::from_millis(500),
-                ..Default::default()
-            });
+            server
+                .set_timeout_config(wagonet::TimeoutConfig {
+                    read_header: Duration::from_millis(500),
+                    ..Default::default()
+                })
+                .unwrap();
 
             loop {
                 match server.read_command().await {

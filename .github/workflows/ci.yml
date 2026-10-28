@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt / clippy / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --all-targets
+
+      - name: Doc tests
+        run: cargo test --doc
+      - name: Example smoke test (ping_example)
+        run: |
+          timeout 60 cargo run --quiet --example ping_example 2>&1 | tee ping_example.log
+          test "${PIPESTATUS[0]}" -eq 0 || { echo "::error::ping_example failed"; exit 1; }
+          grep -qi 'panicked' ping_example.log && { echo "::error::ping_example panicked"; exit 1; }
+          grep -q 'Total connections made: 1' ping_example.log || { echo "::error::ping_example reconnected during idle"; exit 1; }
+
+      - name: Example smoke test (ping_tls_example)
+        run: |
+          timeout 120 cargo run --quiet --example ping_tls_example 2>&1 | tee ping_tls_example.log
+          test "${PIPESTATUS[0]}" -eq 0 || { echo "::error::ping_tls_example failed"; exit 1; }
+          grep -qi 'panicked' ping_tls_example.log && { echo "::error::ping_tls_example panicked"; exit 1; }
+          grep -q 'Total connections made: 1' ping_tls_example.log || { echo "::error::ping_tls_example reconnected during idle"; exit 1; }
+      - name: Guard read_command ping handling in examples
+        run: |
+          if grep -rn 'while let Some' examples/ | grep -q 'read_command'; then
+            echo "::error::read_command() returns Ok(None) for a handled ping, which means 'keep serving this connection'. A 'while let Some(..)' loop cannot express that and closes the connection on the first ping. Use 'loop { match ... }' with an explicit Ok(None) => continue arm."
+            grep -rn 'while let Some' examples/ | grep 'read_command'
+            exit 1
+          fi
+
+  package:
+    name: package check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify package contents
+        run: cargo package --list
+  msrv:
+    name: MSRV (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.85
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify the declared MSRV compiles
+        run: cargo check --all-targets

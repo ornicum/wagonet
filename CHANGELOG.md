@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Non-blocking Drop (HIGH)**: `PingState::stop_ping_task()` is now synchronous (was `async fn` with 5s timeout wait). `Drop` implementations for `ClientTL` and `ClientTLS` no longer block - they only set the stop flag and abort the task handle. This eliminates potential deadlock when dropping clients in async contexts.
 
+- **ACK-withholding stall (MEDIUM)**: waits for the mandatory 1-byte ACK now use a dedicated `TimeoutConfig::read_ack` deadline (5 s by default) instead of `read_header` (60 s). This applies in both directions: `ServerTL::send_data` / `ServerTLS::send_data` waiting for the client's response ACK, and `ClientTL` / `ClientTLS` waiting for the server's request ACK. Previously a peer that read a response header but never ACKed could occupy a server task for the full 60 s. The ACK step itself is unchanged and remains mandatory; only its deadline is new, and it is user-configurable.
+
 ### Documentation
 
 - **Minimum TLS environment (SM-07)**: document that wagonet relies on the platform TLS stack (`native-tls` / system OpenSSL); minimum supported OpenSSL is 3.0.x / 1.1.1w+; cipher and TLS-version policy follow platform defaults; rustls migration out of scope for 0.x.
@@ -28,6 +30,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Removed `max_data_size` from `TimeoutConfig`**: The duplicate `max_data_size` field (which duplicated `max_buffer_size` semantics) has been removed. Data size limits now use the connection's `max_buffer_size` exclusively, configurable via `set_max_buffer_size()`. This eliminates confusion where users could increase buffer size but data would still be rejected at 10 MB.
 
 ### Breaking Changes
+
+- **`TimeoutConfig` gained a `read_ack` field**: exhaustive struct literals must list it.
+
+  **Migration:**
+
+  ```rust
+  // OLD CODE (does not compile: missing field `read_ack`):
+  let cfg = TimeoutConfig {
+      connect: Duration::from_secs(10),
+      read_header: Duration::from_secs(60),
+      read_data: Duration::from_secs(60),
+      write: Duration::from_secs(60),
+      keep_alive: None,
+      connect_total: Duration::from_secs(30),
+      ping_write: Duration::from_secs(5),
+      ping_interval: Duration::from_secs(30),
+  };
+
+  // NEW CODE: add `read_ack`, or use `..Default::default()`:
+  let cfg = TimeoutConfig {
+      read_ack: Duration::from_secs(5),
+      ..Default::default()
+  };
+  ```
 
 - **`read_command` return type changed**: `Result<(u32, usize)>` → `Result<Option<(u32, usize)>>`
   
@@ -78,6 +104,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timeout_config.validate()?;  // must check result
   client.set_timeout_config(config).await?;
   ```
+- **`ServerTL::set_timeout_config` and `ServerTLS::set_timeout_config`**: `()` → `Result<()>`. Both now call `TimeoutConfig::validate_server()` and remain **synchronous**; a rejected configuration leaves the previous one in effect. Server-side validation skips the client-only `ping_interval < read_header` invariant, because a server never initiates pings.
+
+  **Migration:**
+
+  ```rust
+  // OLD CODE (does not compile):
+  server.set_timeout_config(cfg);
+
+  // NEW CODE:
+  server.set_timeout_config(cfg)?;   // or .unwrap() in examples and tests
+  ```
+
 - **`set_max_buffer_size()` return type changed**: `()` → `Result<()>`. Now returns `Error::Config` when the buffer reservation cannot be satisfied (e.g. `usize::MAX`), instead of panicking. The object keeps its previous limit on failure.
 
   **Migration:**
@@ -92,12 +130,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `TimeoutConfig::read_ack` and `DEFAULT_READ_ACK_TIMEOUT` (5 s): dedicated, user-configurable deadline for reading the 1-byte ACK frame that gates every payload. `TimeoutConfig::validate()` rejects a zero value with `Error::Config`. Raise it only for very high-latency links.
+- Unit tests `default_read_ack_is_shorter_than_read_header` and `validate_returns_error_when_read_ack_is_zero` (`timeout_config`)
+- Unit test `server_tl_send_data_ack_timeout_uses_read_ack` (`server_tl`) and `send_message_ack_timeout_uses_read_ack` (`client_tl`): both assert that a peer withholding the ACK is bounded by `read_ack` (200 ms in the test) rather than by `read_header` (30 s in the test)
 - Unit test `server_tl_regular_command` verifying `read_command` returns `Ok(Some(...))` for regular (non-ping) commands
 - Unit test `server_tls_ping_no_payload` verifying `read_command` returns `Ok(None)` for Ping
 - Unit tests for `TimeoutConfig::with_ping_interval()` clamping behavior
 - Unit tests for `TimeoutConfig::validate()` error cases
 - Unit test `pingstate_set_should_stop_and_take_task_handle` for new `PingState` methods
 
+- `TimeoutConfig::validate_server()` — validates only the invariants that
+  apply to a server (non-zero `ping_write` and `read_ack`). Used by
+  `ServerTL::set_timeout_config` / `ServerTLS::set_timeout_config`.
+  `TimeoutConfig::validate()` remains the client-side validator and now
+  delegates to `validate_server()` before adding the `connect_total` and
+  `ping_interval < read_header` checks, so its behaviour for clients is
+  unchanged.
+- `Server::set_timeout_config(TimeoutConfig) -> Result<()>` — the high-level
+  framework can now configure timeouts; validated with
+  `TimeoutConfig::validate_server()` and propagated to every connection
+  accepted afterwards, for both plain TCP and TLS.
+- `Server::timeout_config()` — getter for the currently configured value.
 ### Fixed
 
 - Panic race condition in `ClientTL` and `ClientTLS` (`.unwrap()` after `is_none()` check replaced with proper error handling)
@@ -105,6 +158,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `#[must_use]` added to public functions where appropriate
 - `#[non_exhaustive]` added to public enums (`Command`, `ResponseStatus`); `Error` already had it
 
+- Server `set_timeout_config` no longer silently accepts a configuration that `TimeoutConfig::validate()` rejects; previously a server stored it and failed later at runtime with a misleading `Error::Timeout`.
+
+- server-side `set_timeout_config` no longer applies the client-only `ping_interval < read_header` invariant, which made a strict server `read_header` unconfigurable and caused `ping_example` and `ping_tls_example` to panic at startup.
+- Framework users previously had no way to configure timeouts at all — `Server`
+  always ran its connections on `TimeoutConfig::default()`, so the documented
+  advice to lower `read_header` on untrusted networks was impossible to follow
+  without dropping to the transport-level API.
 ### Removed
 
 - Unreachable `command == 0` checks inside `while let Some(...)` loops in examples and test helpers

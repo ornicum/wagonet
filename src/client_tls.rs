@@ -71,10 +71,32 @@ pub struct ClientTLS {
     command_has_answer: bool,
     buffer: Vec<u8>,
     max_buffer_size: usize,
-    pub timeout_config: TimeoutConfig,
+    timeout_config: TimeoutConfig,
     keep_alive: bool,
     /// Ping state for background keep-alive task.
     ping_state: Arc<PingState>,
+}
+
+impl Clone for ClientTLS {
+    /// Cloning shares the same underlying connection and ping task with the
+    /// original (both are `Arc`-based), so a `ClientTLS` can be cheaply shared
+    /// across tasks. Concurrent requests from clones are serialized by the
+    /// internal in-flight lock. The scratch buffer is *not* shared: each clone
+    /// starts with an empty buffer and reserves capacity on first use.
+    fn clone(&self) -> Self {
+        Self {
+            accept_invalid_certs: self.accept_invalid_certs,
+            address: self.address.clone(),
+            domain: self.domain.clone(),
+            tls_stream: Arc::clone(&self.tls_stream),
+            command_has_answer: self.command_has_answer,
+            buffer: Vec::new(),
+            max_buffer_size: self.max_buffer_size,
+            timeout_config: self.timeout_config.clone(),
+            keep_alive: self.keep_alive,
+            ping_state: Arc::clone(&self.ping_state),
+        }
+    }
 }
 
 /// Placeholder domain assigned to a fresh `ClientTLS` when the caller has not
@@ -213,6 +235,16 @@ impl ClientTLS {
         Ok(())
     }
 
+    /// Current timeout configuration.
+    ///
+    /// The configuration is private; use
+    /// [`set_timeout_config`](Self::set_timeout_config) to change it, which
+    /// validates the `ping_interval < read_header` invariant.
+    #[must_use]
+    pub fn timeout_config(&self) -> &TimeoutConfig {
+        &self.timeout_config
+    }
+
     /// Explicitly establish a TLS connection with retry logic.
     ///
     /// Retries up to 10 times with 1s delay between attempts.
@@ -235,6 +267,12 @@ impl ClientTLS {
         tokio::time::timeout(connect_total, async {
             let mut connector = NativeTlsConnector::builder();
             connector.danger_accept_invalid_certs(self.accept_invalid_certs);
+            // Explicitly pin the minimum TLS version. native-tls already
+            // defaults to TLS 1.2; pinning makes the guarantee explicit and
+            // protects against future default changes in the backend.
+            // Cipher-suite policy follows the platform TLS stack: native-tls
+            // does not expose cipher selection (audit SM-07).
+            connector.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
             let connector = connector.build()?;
             let connector = TlsConnector::from(connector);
             let mut tries: u8 = 0;
@@ -378,14 +416,14 @@ impl ClientTLS {
         stream: &mut TlsStream<TcpStream>,
         is_default: bool,
         command_has_answer: bool,
-        read_header_timeout: Duration,
+        read_timeout: Duration,
         max_buffer_size: usize,
         buffer: &mut Vec<u8>,
     ) -> Result<ResponseHeader, Box<dyn std::error::Error + Send + Sync>> {
         let result_buf_size = ResponseHeader::encoded_len(is_default, command_has_answer);
         buffer.resize(result_buf_size, 0);
 
-        match tokio::time::timeout(read_header_timeout, stream.read_exact(buffer)).await {
+        match tokio::time::timeout(read_timeout, stream.read_exact(buffer)).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 warn!("Receiving request header error: {e}");
@@ -421,11 +459,14 @@ impl ClientTLS {
             buffer,
         )
         .await?;
+        // Wait for the server's request ACK. The server emits it inside
+        // `read_command` before any application code runs, so this uses the
+        // short `read_ack` deadline instead of `read_header`.
         let ack_header = Self::receive_response_header_locked(
             stream,
             true,
             command_has_answer,
-            timeout_config.read_header,
+            timeout_config.read_ack,
             max_buffer_size,
             buffer,
         )

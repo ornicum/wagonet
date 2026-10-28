@@ -22,10 +22,12 @@ async fn backward_compat_old_client_new_server() -> Result<(), Box<dyn Error + S
             connection_count.fetch_add(1, Ordering::SeqCst);
             let (reader, writer) = stream.into_split();
             let mut server = ServerTL::new(reader, writer);
-            server.set_timeout_config(TimeoutConfig {
-                read_header: Duration::from_secs(10),
-                ..Default::default()
-            });
+            server
+                .set_timeout_config(TimeoutConfig {
+                    read_header: Duration::from_secs(10),
+                    ..Default::default()
+                })
+                .unwrap();
 
             // Handle multiple requests without ping
             for _ in 0..3 {

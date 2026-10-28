@@ -1,0 +1,8 @@
+# Build artifacts
+/target
+
+# Local environment and secrets
+.env
+
+# Library crate: let downstream resolve their own dependency versions
+Cargo.lock

@@ -1,42 +1,70 @@
-# wagonet Keep-Alive Architecture
+# wagonet Architecture
 
 ## Overview
-The keep-alive feature allows clients to reuse TCP/TLS connections across multiple request/response cycles, reducing connection overhead for high-frequency workloads.
 
-## Component Diagram
+wagonet exposes two API levels:
+
+- **High-level framework**: `Server` + `ProtocolCommandHandler` + a per-connection `ConnectionHandler` task. The server accepts TCP (or TLS) connections, spawns one task per connection, and drives the binary request/response protocol; the application only implements command handling.
+- **Transport level**: `ClientTL`/`ClientTLS` and `ServerTL`/`ServerTLS`, for direct fine-grained control of individual connections without the server framework.
+
+The payload format is user-defined: wagonet frames messages (header, declared `data_size`, payload) and leaves interpretation to the application. Keep-alive / connection reuse is covered in the sections below.
+
+## Components
 
 ```mermaid
 graph TB
-    subgraph Client["Client Application"]
-        App[Application Code]
-        TL[ClientTL / ClientTLS]
-        Config[TimeoutConfig + KeepAliveConfig]
+    subgraph ServerSide["Server side (high-level framework)"]
+        Server["Server"]
+        Listener["TcpListener"]
+        Acceptor["TlsAcceptor, optional via set_secure (PKCS#12 identity)"]
+        Factory["ProtocolCommandHandler factory"]
+        Sem["Semaphore: max_connections (default 1024, 0 = unlimited)"]
+        Watch["shutdown watch channel"]
+        Drain["drain_timeout (default 5 s)"]
+        CH["ConnectionHandler: one spawned task per connection"]
+        PH["ProtocolHandler"]
+        TR["Transport trait"]
+        STL["ServerTL (plain TCP)"]
+        STLS["ServerTLS (TLS)"]
     end
 
-    subgraph Transport["Transport Layer"]
-        Socket[(socket2::TcpKeepalive)]
-        TcpStream[tokio::net::TcpStream]
-        TlsStream[tokio_native_tls::TlsStream]
+    subgraph ClientSide["Client side (transport level)"]
+        App["Application code"]
+        CTL["ClientTL / ClientTLS"]
+        PS["PingState: background ping task"]
+        Stream["shared stream: Arc + Mutex + Option"]
+        InFlight["in_flight mutex: serializes ping vs request"]
     end
 
-    subgraph Network["Network"]
-        Server[(Server)]
-    end
+    Server --> Listener
+    Server --> Acceptor
+    Server --> Factory
+    Server --> Sem
+    Server --> Watch
+    Server --> Drain
+    Server -->|"accept, then spawn task"| CH
+    CH -->|"runs handle_next in a loop"| PH
+    PH -->|"read_command, receive_data, handler.run, send_response"| TR
+    TR -.->|"implemented by"| STL
+    TR -.->|"implemented by"| STLS
+    CH -->|"plain TCP transport"| STL
+    CH -->|"TLS transport"| STLS
 
-    App -->|handle_message()| TL
-    TL -->|set_timeout_config()| Config
-    Config -->|keep_alive: Option<KeepAliveConfig>| TL
-    
-    TL -.->|keep_alive=true| Socket
-    Socket -->|setsockopt TCP_KEEPIDLE<br/>TCP_KEEPINTVL| TcpStream
-    TL -->|new connection| TcpStream
-    TL -->|TLS handshake| TlsStream
-    TlsStream -->|encrypted| TcpStream
-    TcpStream <-->|TCP packets| Server
-
-    TL -.->|keep_alive=false| TcpStream
-    TcpStream -.->|single request<br/>then shutdown| Server
+    App -->|"handle_message()"| CTL
+    CTL -->|"lazy connect with retry"| Stream
+    PS -->|"pings every ping_interval"| Stream
+    CTL -->|"held around each request"| InFlight
+    PS -->|"try_lock, skips cycle if busy"| InFlight
+    Stream <-->|"binary protocol frames"| STL
 ```
+
+Component notes:
+
+- **`Server`** owns the `TcpListener`, an optional `TlsAcceptor` (enabled via `set_secure` from a PKCS#12 identity), the `ProtocolCommandHandler` factory (invoked once per connection), a `Semaphore` limiting concurrency to `max_connections` (default 1024, `0` = unlimited), a shutdown `watch` channel, `drain_timeout` (default 5 s), and a `TimeoutConfig` applied to every accepted connection.
+- **`ConnectionHandler`** is the per-connection spawned task; it runs the `ProtocolHandler::handle_next` loop and applies the `Server`'s `max_buffer_size` and `TimeoutConfig` to the transport it builds (`ServerTL` or `ServerTLS`); a configuration the transport rejects fails that single connection with `Error::Config` rather than the whole server. Application handler errors become an `Error` status response and the connection stays open; transport errors close the connection.
+- **`ProtocolHandler`** orchestrates `read_command` → `receive_data` → `handler.run` → `send_response` over the `Transport` trait, which is implemented by `ServerTL` and `ServerTLS`.
+- **`ClientTL`/`ClientTLS`** connect lazily on first use, retrying up to `DEFAULT_MAX_CONNECT_RETRIES = 10` times at a fixed 1 s delay, with the whole loop bounded by `connect_total`. A `PingState` background task shares the stream via `Arc<Mutex<Option<Stream>>>`, and an `in_flight` mutex serializes pings against requests. `Clone` shares the connection and the ping task.
+- **Keep-alive (TCP level)**: when keep-alive is enabled, `ClientTL` configures OS-level TCP keep-alive probes via `socket2` (`TcpKeepalive` with `time`/`interval` from `KeepAliveConfig`, i.e. `TCP_KEEPIDLE`/`TCP_KEEPINTVL`); without it, the connection serves a single request and is then shut down.
 
 ## Connection Lifecycle
 
@@ -51,7 +79,22 @@ stateDiagram-v2
     Disconnected --> [*]
 ```
 
-## Request/Response Flow (keep_alive=true)
+## Wire Protocol
+
+All integers big-endian. The wire protocol uses a bidirectional ACK lock-step:
+
+| Direction | Frame | Size | Description |
+|---|---|---|---|
+| Client → Server | Request Header | 8 B | `command: u32`, `data_size: u32` |
+| Server → Client | Request ACK | 1 B | `status`: `1` = ready, `7` = size exceeds server `max_buffer_size` |
+| Client → Server | Request Payload | `data_size` B | Stream of payload bytes |
+| Server → Client | Response Header | 5 B | `status: u8`, `data_size: u32` |
+| Client → Server | Response ACK | 1 B | `status = 1`; sent before status validation |
+| Server → Client | Response Payload | `data_size` B | Stream of response bytes |
+| Either | Ping | 8 B | `command = 0, data_size = 0`; server auto-ACKs with `status = 1` |
+| Either | No-answer | 1 B | Default header only, no payload. Incompatible with wagonet's `send_data` path. |
+
+### Sequence Diagram
 
 ```mermaid
 sequenceDiagram
@@ -69,11 +112,24 @@ sequenceDiagram
         Server-->>Socket: TCP SYN-ACK
         Socket-->>ClientTL: connected
     end
-    ClientTL->>Server: send request header + data
-    Server-->>ClientTL: response header + data
-    ClientTL-->>App: response bytes
-    Note over ClientTL,Server: Connection stays open<br/>for next request
+    ClientTL->>Server: request header (8 B): command u32, data_size u32
+    Server-->>ClientTL: request ACK (status 1 = ready, or 7 = size exceeds max_buffer_size)
+    alt size exceeds max_buffer_size
+        ClientTL-->>App: ResponseError, abort
+    else ACK received (status 1)
+        ClientTL->>Server: request payload (data_size bytes)
+        Server->>ClientTL: response header (status: u8, data_size: u32)
+        ClientTL->>Server: response ACK (status = 1, sent before validation)
+        Server->>ClientTL: response payload
+    end
+    alt ping (command = 0, data_size = 0)
+        Note right of Server: server auto-ACKs with status = 1; returns Ok(None)
+    else no-answer mode (command_has_answer = false)
+        Note right of Server: 1-byte default header, no payload
+    end
 ```
+
+Status codes: reference `ResponseStatus` (0 = Unknown, 1 = Ok, 2 = Finish — closes connection after response, 3 = Error, 4–13 = application-defined, 7 = InvalidDataSize used by the transport).
 
 ## Error Handling & Retry Logic
 
@@ -91,19 +147,20 @@ flowchart TD
     subgraph Note[No built-in retry]
     RetryNote[Note: No built-in retry; caller responsibility]
     end
+```
+
+## Server Shutdown Sequence
+
+1. `Server::shutdown()` or `shutdown_handle()` sends signal via watch channel.
+2. Accept loop breaks on next iteration (or immediately for `shutdown_handle`).
+3. `run()` waits up to `drain_timeout` for in-flight connection tasks to finish.
+4. Tasks still running after drain timeout are `abort()`ed.
+5. File descriptors are closed via `Drop` (note: no TLS `close_notify` on abort; tracked in TODO.md).
 
 ## Key Implementation Details
 
-### TCP Keep-Alive Configuration
-```rust
-// socket2::TcpKeepalive
-let tcp_keepalive = TcpKeepalive::new()
-    .with_time(ka.time)        // TCP_KEEPIDLE: idle time before first probe
-    .with_interval(ka.interval); // TCP_KEEPINTVL: interval between probes
-// Note: TCP_KEEPCNT (retries) not exposed in socket2 0.5
-```
+### TimeoutConfig / KeepAliveConfig
 
-### Configuration Structure
 ```rust
 pub struct KeepAliveConfig {
     pub time: Duration,      // default: 30s
@@ -113,23 +170,69 @@ pub struct KeepAliveConfig {
 pub struct TimeoutConfig {
     pub connect: Duration,
     pub read_header: Duration,
+    /// Timeout for reading the 1-byte ACK frame a peer must return before a
+    /// payload is streamed.
+    ///
+    /// The ACK is a mandatory step of the wire protocol and is produced by the
+    /// receiver as soon as it has validated the declared `data_size`, so this
+    /// window is deliberately much shorter than `read_header`: a peer that
+    /// withholds the ACK would otherwise tie up the task for the whole
+    /// `read_header` duration. Raise it only for very high-latency links.
+    /// Default: 5 seconds.
+    pub read_ack: Duration,
     pub read_data: Duration,
     pub write: Duration,
-    pub keep_alive: Option<KeepAliveConfig>, // None = OS defaults
+    pub keep_alive: Option<KeepAliveConfig>,
+    /// Overall deadline for the connect retry loop.
+    /// Default: 30 seconds.
+    pub connect_total: Duration,
+    /// Timeout for writing ping responses.
+    /// Default: 5 seconds.
+    pub ping_write: Duration,
+    /// Interval for sending ping requests to keep the connection alive.
+    /// Default: 30 seconds. Must be less than read_header to be effective.
+    pub ping_interval: Duration,
 }
 ```
 
+Defaults match `src/timeout_config.rs`:
+- `DEFAULT_CONNECT_TIMEOUT`: 10 s
+- `DEFAULT_READ_HEADER_TIMEOUT`: 60 s
+- `DEFAULT_READ_ACK_TIMEOUT`: 5 s
+- `DEFAULT_READ_DATA_TIMEOUT`: 60 s
+- `DEFAULT_WRITE_TIMEOUT`: 60 s
+- `DEFAULT_KEEP_ALIVE_TIME`: 30 s
+- `DEFAULT_KEEP_ALIVE_INTERVAL`: 10 s
+- `DEFAULT_PING_INTERVAL`: 30 s
+- `DEFAULT_PING_WRITE_TIMEOUT`: 5 s
+- `DEFAULT_MAX_CONNECT_RETRIES`: 10
+- `DEFAULT_CONNECT_RETRY_DELAY`: 1 s
+- `DEFAULT_CONNECT_TOTAL_TIMEOUT`: 30 s
+
+Validation is side-aware. `TimeoutConfig::validate()` is used by clients and
+enforces the zero-deadline checks plus `ping_interval < read_header`.
+`TimeoutConfig::validate_server()` is used by `ServerTL` / `ServerTLS` and
+enforces only the zero-deadline checks: a server never initiates pings and never
+dials out, so `ping_interval`, `connect` and `connect_total` do not apply to it.
 ### Usage Example
+
 ```rust
 let mut client = ClientTL::new("127.0.0.1:8080".to_string());
-client.set_keep_alive(true);
+client.set_keep_alive(true).await;
 client.set_timeout_config(TimeoutConfig {
+    connect: Duration::from_secs(10),
+    read_header: Duration::from_secs(60),
+    read_ack: Duration::from_secs(5),
+    read_data: Duration::from_secs(60),
+    write: Duration::from_secs(60),
     keep_alive: Some(KeepAliveConfig {
         time: Duration::from_secs(60),
         interval: Duration::from_secs(15),
     }),
-    ..Default::default()
-});
+    connect_total: Duration::from_secs(30),
+    ping_write: Duration::from_secs(5),
+    ping_interval: Duration::from_secs(30),
+}).await?;
 
 // Multiple requests reuse same connection
 let resp1 = client.handle_message(1, b"hello").await?;
@@ -143,8 +246,12 @@ let resp2 = client.handle_message(2, b"world").await?;
 3. **Connection lifecycle**: Stream is cleared on failure; caller is responsible for retries
 4. **Resource Cleanup**: `disconnect()` clears stream on both success and error paths
 5. **No Secrets in Logs**: All logging uses fixed strings and error codes only
-6. **Minimum TLS environment**: wagonet relies on the platform TLS stack (`native-tls` / system OpenSSL via `tokio-native-tls`); it does not vendor a TLS implementation. Minimum supported OpenSSL is **3.0.x / 1.1.1w+**. Cipher-suite and TLS-version policy follow platform defaults; a rustls migration is out of scope for 0.x (audit SM-07).
+6. **Minimum TLS environment**: wagonet relies on the platform TLS stack (`native-tls` / system OpenSSL via `tokio-native-tls`); it does not vendor a TLS implementation. Minimum supported OpenSSL is **3.0.x / 1.1.1w+**. Cipher-suite policy follows platform defaults, and the minimum protocol version is pinned to TLS 1.2 (see item 11); a rustls migration is out of scope for 0.x (audit SM-07).
 7. **No protocol-level authentication, replay protection, or sequencing**: the wire protocol provides none of these guarantees of its own; they are TLS-only. Applications on untrusted paths without TLS must add nonces and sequence numbers themselves (audit SM-09).
 8. **Keep-alive holds idle connections indefinitely**: the ping keep-alive intentionally keeps connections open as long as pings succeed; there is no idle cap by design (WONTFIX-by-design). Applications needing an idle timeout should drop the client (September audit item).
 9. **No-answer mode limitation**: `set_command_has_answer(false)` is compatible only with servers that send no response frames at all; it is **not** compatible with wagonet's own `Server`/`ServerTL`/`ServerTLS` `send_data` path, which sends a response-header ACK (audit SI-09, documented limitation until a wire flag is designed).
 10. **Shutdown idempotency**: `Server::shutdown()` and `shutdown_handle()` are idempotent; a send failure when no receiver remains is logged at `tracing::debug!` rather than silently dropped (audit SM-12).
+11. **Minimum TLS 1.2 pinned**: Explicitly pinned via `min_protocol_version(Some(Protocol::Tlsv12))` on the client connector and server acceptor (native-tls already defaults to TLS 1.2; the explicit pin protects against backend default changes).
+12. **Memory budget**: Worst case ≈ `max_buffer_size` (10 MiB default) × `max_connections` (1024 default). Pre-allocation sized by the declared `data_size` after validation is an intentional performance trade-off and a frozen design decision — it is not to be redesigned into chunked reads.
+13. **Slowloris**: Built-in mitigation is the `read_header` timeout for header reads and the shorter `read_ack` timeout for the ACK phase; lower them on untrusted networks; rate limiting is a deployment concern.
+14. **Mandatory ACK contract**: The wire protocol requires an ACK in both directions at every step (request ACK and response ACK); without it, the protocol deadlocks (see Wire protocol section). Each ACK wait is bounded by the configurable `read_ack` timeout (5 s by default) rather than the longer `read_header` window, which is what limits the impact of a peer that withholds the ACK.

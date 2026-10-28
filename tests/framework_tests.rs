@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use wagonet::protocol_structs::ResponseStatus;
-use wagonet::{ClientTL, Error, ProtocolCommandHandler, Result, Server};
+use wagonet::{ClientTL, Error, ProtocolCommandHandler, Result, Server, TimeoutConfig};
 
 // ============================================================================
 // Test handlers
@@ -755,4 +755,63 @@ async fn test_server_drain_on_shutdown() -> Result<()> {
     );
 
     Ok(())
+}
+/// A `Server`-level `TimeoutConfig` must actually reach the per-connection
+/// transport. Proof: with a 300 ms `read_header`, a client that connects and
+/// then stays silent must be dropped almost immediately. On the library default
+/// (60 s) it would not be, so the bounded wait below can only succeed if the
+/// configuration was propagated.
+#[tokio::test]
+async fn test_framework_propagates_timeout_config() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    let port = find_available_port();
+    let addr = format!("127.0.0.1:{port}");
+
+    let mut server = Server::new(addr.clone(), 1024 * 1024);
+    server.set_protocol_command_handler_factory(|| {
+        Box::new(EchoHandler {
+            call_count: Arc::new(AtomicUsize::new(0)),
+        })
+    });
+    server
+        .set_timeout_config(TimeoutConfig {
+            read_header: Duration::from_millis(300),
+            ..Default::default()
+        })
+        .expect("strict read_header must be accepted server-side");
+    server.set_drain_timeout(Duration::from_millis(200));
+    let shutdown = server.shutdown_handle();
+
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    // The server binds inside run(), so retry until the port accepts.
+    let mut silent_client = loop {
+        if let Ok(stream) = TcpStream::connect(&addr).await {
+            break stream;
+        }
+        sleep(Duration::from_millis(25)).await;
+    };
+
+    // Say nothing at all: no request header, no ping. The server must give up
+    // after its configured read_header, not after the 60 s default.
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 1];
+    let read = timeout(Duration::from_secs(5), silent_client.read(&mut buf)).await;
+    let elapsed = started.elapsed();
+
+    let n = read
+        .expect("idle connection was not dropped within 5 s: TimeoutConfig was not propagated to the transport")
+        .expect("reading from the idle connection failed");
+    assert_eq!(n, 0, "expected EOF once the server dropped the connection");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "server took {elapsed:?} to drop an idle connection; expected well under 5 s"
+    );
+
+    let _ = shutdown.send(true);
+    let _ = timeout(Duration::from_secs(10), server_task).await;
 }

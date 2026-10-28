@@ -41,6 +41,7 @@ use tracing::{error, info};
 
 use crate::connection_handler::ConnectionHandler;
 use crate::protocol_command_handler::ProtocolCommandHandler;
+use crate::timeout_config::TimeoutConfig;
 
 /// High-level TCP/TLS server.
 ///
@@ -66,6 +67,7 @@ pub struct Server {
     is_tls: bool,
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     max_buffer_size: usize,
+    timeout_config: TimeoutConfig,
     protocol_command_handler_factory:
         Option<Box<dyn Fn() -> Box<dyn ProtocolCommandHandler> + Send + Sync + 'static>>,
     shutdown_tx: watch::Sender<bool>,
@@ -95,6 +97,7 @@ impl Server {
             is_tls: false,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             max_buffer_size,
+            timeout_config: TimeoutConfig::default(),
             max_connections: 1024,
             tls_acceptor: None,
             protocol_command_handler_factory: None,
@@ -129,7 +132,14 @@ impl Server {
         password: &str,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let identity = Identity::from_pkcs12(identity, password)?;
-        let native_acceptor = NativeTlsAcceptor::builder(identity).build()?;
+        let mut acceptor_builder = NativeTlsAcceptor::builder(identity);
+        // Explicitly pin the minimum TLS version. native-tls already defaults
+        // to TLS 1.2; pinning makes the guarantee explicit and protects
+        // against future default changes in the backend. Client-certificate
+        // authentication (mTLS) is not exposed by native-tls; see SECURITY.md
+        // for the platform limitation.
+        acceptor_builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
+        let native_acceptor = acceptor_builder.build()?;
         let tls_acceptor = TlsAcceptor::from(native_acceptor);
 
         self.is_tls = true;
@@ -162,6 +172,35 @@ impl Server {
     pub fn set_max_connections(&mut self, max_connections: usize) {
         self.max_connections = max_connections;
     }
+
+    /// Set the timeout configuration applied to connections accepted after
+    /// this call.
+    ///
+    /// Call this before [`Self::run`]. Connections that have already been
+    /// accepted keep the configuration they were created with, so changing it
+    /// at runtime does not affect live connections.
+    ///
+    /// Returns `Error::Config` when [`TimeoutConfig::validate_server`]
+    /// rejects the configuration, in which case the previous configuration
+    /// stays in effect. Validation is server-side: the client-only
+    /// `ping_interval < read_header` invariant is not enforced here, because a
+    /// server never initiates pings — it only replies to them.
+    ///
+    /// Lowering `read_header` is the built-in mitigation against
+    /// header-starvation (Slowloris) attacks on untrusted networks.
+    pub fn set_timeout_config(&mut self, timeout_config: TimeoutConfig) -> crate::Result<()> {
+        timeout_config.validate_server()?;
+        self.timeout_config = timeout_config;
+        Ok(())
+    }
+
+    /// The timeout configuration currently applied to newly accepted
+    /// connections.
+    #[must_use]
+    pub fn timeout_config(&self) -> &TimeoutConfig {
+        &self.timeout_config
+    }
+
     /// Set the maximum time to wait for in-flight connections to finish
     /// after shutdown is signaled.
     ///
@@ -187,7 +226,7 @@ impl Server {
     /// `Self::shutdown_handle` when the shutdown trigger must
     /// live in a different task or component (e.g. a signal handler).
     pub fn shutdown(&self) {
-        if let Err(_) = self.shutdown_tx.send(true) {
+        if self.shutdown_tx.send(true).is_err() {
             tracing::debug!("shutdown signaled with no active receivers");
         }
     }
@@ -285,6 +324,7 @@ impl Server {
                         stream,
                         peer,
                         self.max_buffer_size,
+                        self.timeout_config.clone(),
                         self.shutdown_rx.clone(),
                     );
                     if self.is_tls
@@ -344,5 +384,64 @@ impl Server {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+    use crate::timeout_config::{DEFAULT_READ_ACK_TIMEOUT, DEFAULT_READ_HEADER_TIMEOUT};
+
+    #[test]
+    fn set_timeout_config_rejects_invalid_and_keeps_previous() {
+        let mut server = Server::new("127.0.0.1:0".to_string(), 1024 * 1024);
+
+        // A zero read_ack can never succeed: reject it, store nothing.
+        let err = server
+            .set_timeout_config(TimeoutConfig {
+                read_ack: Duration::ZERO,
+                ..Default::default()
+            })
+            .unwrap_err();
+        match err {
+            Error::Config(msg) => assert!(msg.contains("read_ack")),
+            _ => panic!("expected Error::Config for read_ack = 0"),
+        }
+
+        // The defaults survived the rejection.
+        assert_eq!(server.timeout_config().read_ack, DEFAULT_READ_ACK_TIMEOUT);
+        assert_eq!(
+            server.timeout_config().read_header,
+            DEFAULT_READ_HEADER_TIMEOUT
+        );
+
+        // A valid configuration is accepted and observable through the getter.
+        server
+            .set_timeout_config(TimeoutConfig {
+                read_ack: Duration::from_secs(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(server.timeout_config().read_ack, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn set_timeout_config_allows_strict_read_header() {
+        let mut server = Server::new("127.0.0.1:0".to_string(), 1024 * 1024);
+
+        // A strict read_header is the Slowloris mitigation and must be settable
+        // even though it is far below the default ping_interval: the server
+        // never sends pings, so that invariant does not apply to it.
+        server
+            .set_timeout_config(TimeoutConfig {
+                read_header: Duration::from_millis(300),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            server.timeout_config().read_header,
+            Duration::from_millis(300)
+        );
     }
 }

@@ -1,21 +1,21 @@
 [package]
 name = "wagonet"
-version = "0.8.2"
+version = "0.9.0"
 edition = "2024"
+rust-version = "1.85"
 description = "High-performance async TCP/TLS transport library with custom protocol"
 repository = "https://github.com/ornicum/wagonet"
 documentation = "https://docs.rs/wagonet"
-homepage = "https://github.com/ornicum/wagonet"
 license = "MIT OR Apache-2.0"
 keywords = ["tcp", "tls", "async", "transport", "protocol"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
-include = ["src/**/*", "examples/**/*", "LICENSE-MIT", "LICENSE-APACHE", "README.md", "docs/**/*"]
+include = ["src/**/*", "examples/**/*", "LICENSE-MIT", "LICENSE-APACHE", "README.md", "docs/architecture.md"]
 
 [workspace]
 
 [dependencies]
-tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 native-tls = "0.2.18"
 tokio-native-tls = "0.3.1"
 tracing = "0.1.44"

@@ -58,7 +58,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("TLS handshake completed for: {}", addr);
 
             let mut server = ServerTLS::new(tls_stream);
-            while let Some((_cmd, size)) = server.read_command().await.unwrap() {
+            loop {
+                let (_cmd, size) = match server.read_command().await.unwrap() {
+                    Some(pair) => pair,
+                    // A ping was auto-ACKed inside read_command; keep serving.
+                    None => continue,
+                };
                 let data = match server.receive_data(size).await {
                     Ok(d) => d,
                     Err(e) => {

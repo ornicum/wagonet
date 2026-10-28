@@ -1,222 +1,386 @@
 # wagonet
 
-High-performance async TCP/TLS transport library with custom binary protocol.
-
 [![Crates.io](https://img.shields.io/crates/v/wagonet.svg)](https://crates.io/crates/wagonet)
 [![Documentation](https://docs.rs/wagonet/badge.svg)](https://docs.rs/wagonet)
 [![License](https://img.shields.io/crates/l/wagonet.svg)](https://github.com/ornicum/wagonet#license)
 [![Build Status](https://github.com/ornicum/wagonet/workflows/CI/badge.svg)](https://github.com/ornicum/wagonet/actions)
 
-## Features
+wagonet is a **transport layer**, not a serialization framework. It replaces
+HTTP/2 in gRPC-style architectures with a lean request/response protocol over
+plain TCP or TLS; the payload format (protobuf via `prost`, `bincode`, raw
+bytes) is your choice. Two API levels:
 
-- **Custom Binary Protocol**: 1-byte header for empty payloads, 5-byte header (u8 status + u32 data_size) for data
-- **TCP & TLS Support**: Native TLS via `native-tls`/`tokio-native-tls`, plain TCP via `tokio::net`
-- **Configurable Timeouts**: Separate timeouts for connect, read header, read data, write
-- **TCP Keep-Alive**: Configurable idle time and probe interval via `socket2`
-- **Connection Reuse**: Keep-alive with bounded retry (1 retry) and health-aware reconnection
-- **Secure TLS Defaults**: Certificate validation enabled by default
-- **No-Answer Mode**: Fire-and-forget commands
-- **Buffer Protection**: Configurable max buffer size (10 MB default)
-- **Async/Await**: Built on `tokio` with full async/await support
-- ⚠️ **Plain TCP is unencrypted.** `ClientTL` and `ServerTL` transmit all commands, payloads, and statuses in the clear. Use `ClientTLS`/`ServerTLS` (TLS mode) for confidentiality and integrity on untrusted networks.
-
-
-## Quick Start
-
-Add to `Cargo.toml`:
+- **High-level framework** — `Server` + `ProtocolCommandHandler`: implement one
+  trait with business logic; the framework owns the accept loop, per-connection
+  tasks, connection limits, and graceful shutdown.
+- **Transport level** — `ClientTL`/`ClientTLS`, `ServerTL`/`ServerTLS`: full
+  control over socket lifecycle and framing.
 
 ```toml
 [dependencies]
-wagonet = "0.5"
+wagonet = "0.9"
 ```
 
-### Plain TCP Client
+> ⚠️ **Plain TCP is unencrypted.** `ClientTL` and `ServerTL` transmit all
+> commands, payloads, and statuses in the clear. Use `ClientTLS`/`ServerTLS`
+> for confidentiality and integrity on untrusted networks.
+
+## Features
+
+- Custom binary protocol with **mandatory ACK flow control** on every frame boundary
+- TCP & TLS; platform TLS via `native-tls`; minimum **TLS 1.2** explicitly pinned on client and server
+- Secure TLS defaults: certificate validation ON; placeholder domain rejected before any network I/O
+- Keep-alive: application-level ping task + optional OS-level TCP keep-alive (`socket2`)
+- Connection reuse with health-aware reconnection
+- Configurable timeouts (connect, connect_total, read_header, read_ack, read_data, write, ping_write, ping_interval), validated against the `ping_interval < read_header` invariant
+- Buffer protection: declared sizes validated against `max_buffer_size` (10 MiB default) **before** allocation, on both sides
+- No-answer mode (fire-and-forget)
+- Graceful shutdown: idempotent, watch-channel based, with drain timeout
+- Typed errors (`wagonet::Error`, `#[non_exhaustive]`), `wagonet::Result<T>`
+- No `unwrap`/`panic!` in production code (verified by security audits)
+- Clients implement `Clone`: clones share the connection and ping task; concurrent requests are serialized by an internal in-flight lock
+
+## Quick Start
+
+### High-level server
 
 ```rust
-use wagonet::{ClientTL, TimeoutConfig, KeepAliveConfig};
-use std::time::Duration;
+use async_trait::async_trait;
+use wagonet::protocol_structs::ResponseStatus;
+use wagonet::{ProtocolCommandHandler, Result, Server};
+
+struct EchoHandler;
+
+#[async_trait]
+impl ProtocolCommandHandler for EchoHandler {
+    // One handler instance per connection; `command == 0` (ping) never
+    // reaches user code — it is handled by the transport.
+    async fn run(&mut self, command: u32, data: Vec<u8>) -> Result<(ResponseStatus, Vec<u8>)> {
+        match command {
+            1 => Ok((ResponseStatus::Ok, data)), // echo
+            // Err(_) -> Error status, empty payload, connection stays open
+            _ => Err(format!("unknown command: {command}").into()),
+        }
+    }
+}
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = ClientTL::new("127.0.0.1:8080".to_string());
-    
-    // Enable keep-alive with custom timing
-    client.set_keep_alive(true).await;
-    client.set_timeout_config(TimeoutConfig {
-        keep_alive: Some(KeepAliveConfig {
-            time: Duration::from_secs(60),    // idle before first probe
-            interval: Duration::from_secs(15), // interval between probes
-        }),
-        ..Default::default()
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut server = Server::new("127.0.0.1:8080".to_string(), 10 * 1024 * 1024);
+    server.set_protocol_command_handler_factory(|| Box::new(EchoHandler));
+
+    // Optional: graceful shutdown from another task (e.g. Ctrl+C)
+    let shutdown_handle = server.shutdown_handle();
+    tokio::spawn(async move {
+        tokio::signal::ctrl_c().await.ok();
+        let _ = shutdown_handle.send(true);
     });
+
+    server.run().await
+}
+```
+
+### Client (plain TCP)
+
+```rust
+use wagonet::ClientTL;
+
+#[tokio::main]
+async fn main() -> wagonet::Result<()> {
+    let mut client = ClientTL::new("127.0.0.1:8080".to_string());
+    client.set_keep_alive(true).await; // reuse one connection + ping keep-alive
 
     // Multiple requests reuse the same connection
     let response = client.handle_message(1, b"hello").await?;
     println!("Response: {:?}", String::from_utf8_lossy(&response));
 
-    let response2 = client.handle_message(2, b"world").await?;
+    let response2 = client.handle_message(1, b"world").await?;
     println!("Response 2: {:?}", String::from_utf8_lossy(&response2));
 
-    Ok(())
+    client.disconnect().await
 }
 ```
 
-### TLS Client
+### Client (TLS)
 
 ```rust
-use wagonet::{ClientTLS, TimeoutConfig};
-use std::time::Duration;
+use wagonet::ClientTLS;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> wagonet::Result<()> {
     let mut client = ClientTLS::new("example.org:443".to_string());
-    
-    // TLS certificate validation is ON by default
+
+    // Certificate validation is ON by default; the real domain is required.
     client.set_domain("example.org".to_string());
-    
-    // For self-signed certs in development only:
+
+    // Self-signed certs, development ONLY:
     // client.danger_accept_invalid_certs(true);
 
     let response = client.handle_message(1, b"hello").await?;
-    println!("Response: {:?}", response);
-
-    Ok(())
+    println!("Response: {} bytes", response.len());
+    Ok()
 }
 ```
 
-### Server
+### Transport-level server
 
 ```rust
-use wagonet::{ServerTL, ServerTLS};
+use wagonet::ServerTL;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:8080").await?;
-    
+
     loop {
         let (stream, addr) = listener.accept().await?;
-        println!("Client connected: {}", addr);
-        
         let (reader, writer) = stream.into_split();
         let mut server = ServerTL::new(reader, writer);
-        
+
         tokio::spawn(async move {
             loop {
                 match server.read_command().await {
+                    // Ping (command=0) is handled inside read_command:
+                    // the ACK is sent and Ok(None) is returned.
                     Ok(Some((cmd, size))) => {
-                        let data = server.receive_data(size).await?;
-                        println!("Received cmd={}, size={}, data={:?}", cmd, size, data);
-                        
-                        // Echo back
-                        server.send_data(1, Some(&data)).await?;
+                        let data = match server.receive_data(size).await {
+                            Ok(d) => d,
+                            Err(_) => break,
+                        };
+                        if server.send_data(1, Some(&data)).await.is_err() {
+                            break;
+                        }
                     }
-                    Ok(None) => {
-                        // Ping handled automatically, ACK already sent
-                        continue;
-                    }
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        break;
-                    }
+                    Ok(None) => continue,
+                    Err(_) => break,
                 }
             }
+            println!("{addr} disconnected");
         });
-```
-
-## Configuration
-
-### TimeoutConfig
-
-```rust
-pub struct TimeoutConfig {
-    pub connect: Duration,        // Default: 10s
-    pub read_header: Duration,    // Default: 60s
-    pub read_data: Duration,      // Default: 60s
-    pub write: Duration,          // Default: 60s
-    pub keep_alive: Option<KeepAliveConfig>, // None = OS defaults
+    }
 }
 ```
-
-### KeepAliveConfig
-
-```rust
-pub struct KeepAliveConfig {
-    pub time: Duration,      // TCP_KEEPIDLE: idle time before first probe (default: 30s)
-    pub interval: Duration,  // TCP_KEEPINTVL: interval between probes (default: 10s)
-}
-```
-### Keep-Alive
-
 
 ## Protocol
 
-### Request Header (Client → Server)
+All multi-byte integers are **big-endian**.
 
-| Field | Size | Description |
-|-------|------|-------------|
-| command | u32 | Command identifier |
-| data_size | u32 | Payload size in bytes |
+Framing table:
 
-### Response Header (Server → Client)
+| Step | Direction | Frame | Layout |
+|------|-----------|-------|--------|
+| 1 | Client → Server | Request header | `command: u32` + `data_size: u32` (8 bytes) |
+| 2 | Server → Client | Request ACK | `status: u8` (1 byte; `1` = ready, `7` = size exceeds server limit) |
+| 3 | Client → Server | Request payload | `data_size` bytes (sent only after ACK status `1`) |
+| 4 | Server → Client | Response header | `status: u8` + `data_size: u32` (5 bytes) |
+| 5 | Client → Server | Response ACK | `status: u8` (1 byte, `1`) |
+| 6 | Server → Client | Response payload | `data_size` bytes (sent only after ACK) |
 
-| Field | Size | Description |
-|-------|------|-------------|
-| status | u8 | 0 = OK, 1-255 = error codes |
-| data_size | u32 | Payload size in bytes |
+The full exchange:
 
-### Empty Payload Optimization
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    C->>S: 1. Request header (8 B): command u32, data_size u32
+    S->>C: 2. ACK (1 B): status=1 ready (7 = too large)
+    C->>S: 3. Request payload (data_size bytes)
+    Note over S: handler.run(command, data)
+    S->>C: 4. Response header (5 B): status u8, data_size u32
+    C->>S: 5. ACK (1 B): status=1
+    S->>C: 6. Response payload (data_size bytes)
+```
 
-When `data_size == 0`, the header is only 1 byte (just the status byte).
-### Protocol guarantees
+> The ACK is a **mandatory** part of the wire protocol — the receiver-side
+> flow-control gate. Neither side streams a payload until the receiver has
+> validated the declared `data_size` against its own `max_buffer_size` and
+> acknowledged readiness. This is the protocol's protection against
+> oversized/unwanted data. Non-wagonet peers **MUST** implement the ACK step;
+> otherwise the sender blocks until the configurable `read_ack` timeout
+> expires (5 s by default, deliberately shorter than `read_header`) and the
+> connection is dropped.
 
+Status codes table (`ResponseStatus`):
 
-## API Reference
+| Value | Name | Meaning |
+|-------|------|---------|
+| 0 | Unknown | Unknown/unmapped status |
+| 1 | Ok | Success (also the ACK "ready" value) |
+| 2 | Finish | Success; close the connection after this response |
+| 3 | Error | Application error; connection stays open |
+| 4 | DatabaseError | Application-defined |
+| 5 | InvalidCommand | Application-defined |
+| 6 | InvalidData | Application-defined |
+| 7 | InvalidDataSize | Declared size exceeds `max_buffer_size` |
+| 8 | InvalidDataFormat | Application-defined |
+| 9 | InvalidDataValue | Application-defined |
+| 10 | InvalidDomain | Application-defined |
+| 11 | InvalidRequest | Application-defined |
+| 12 | InvalidResponse | Application-defined |
+| 13 | InvalidSignature | Application-defined |
 
-### ClientTL (Plain TCP)
+Ping: `command = 0, data_size = 0`; the server ACKs it with a 1-byte `status = 1` response automatically inside `read_command()` (user handlers never see pings). With `set_keep_alive(true)`, a background task pings every `ping_interval`. A ping with `data_size != 0` is a protocol violation.
+
+No-answer mode: `set_command_has_answer(false)` /
+`handle_message_with_no_answer()` switches the response frame to a 1-byte
+status header with no payload. ⚠️ Compatible **only** with servers that send
+no response frames at all; NOT compatible with wagonet's own
+`Server`/`ServerTL`/`ServerTLS` `send_data` path (audit SI-09, documented limitation).
+
+## Configuration
+
+`TimeoutConfig` table (all fields, with defaults):
+
+| Field | Default | Purpose |
+|-------|---------|---------|
+| `connect` | 10 s | One TCP connect attempt |
+| `connect_total` | 30 s | Overall deadline for the connect retry loop |
+| `read_header` | 60 s | Reading a request/response header |
+| `read_ack` | 5 s | Reading the 1-byte ACK that gates each payload |
+| `read_data` | 60 s | Reading a payload |
+| `write` | 60 s | Writing headers/payloads |
+| `ping_write` | 5 s | Server-side ping response write |
+| `ping_interval` | 30 s | Client keep-alive ping period |
+| `keep_alive` | `None` | Optional OS-level TCP keep-alive (`KeepAliveConfig`) |
+
+Validation of `TimeoutConfig` happens on both sides, with side-appropriate
+rules. Clients validate via `set_timeout_config(...).await?`
+(`TimeoutConfig::validate`); servers validate via the synchronous
+`set_timeout_config(...)?` (`TimeoutConfig::validate_server`). Both return
+`Error::Config` on violation and keep the previously stored configuration when
+they reject. The `ping_interval < read_header` invariant is **client-only** — a
+server never sends pings, it only replies to them — so `validate_server` does
+not enforce it, and a strict server `read_header` needs no `ping_interval`.
+`TimeoutConfig::with_ping_interval()` clamps `ping_interval < read_header`
+automatically.
+
+`KeepAliveConfig`: `time` (TCP_KEEPIDLE, default 30 s), `interval`
+(TCP_KEEPINTVL, default 10 s); applied when `keep_alive` is `Some(..)` and
+client keep-alive is enabled.
+
+Server knobs: `Server::new(address, max_buffer_size)`;
+`set_max_connections(n)` (default **1024**, `0` = unlimited; excess clients
+wait in the OS backlog, not rejected); `set_drain_timeout(d)` (default **5 s**
+graceful-shutdown drain); `set_secure(pkcs12_bytes, password)` enables TLS;
+`set_timeout_config(cfg) -> Result<()>`: configures per-connection timeouts
+(`read_header`, `read_ack`, etc.) for connections accepted after this call;
+validated with `TimeoutConfig::validate_server`; lowering `read_header` is the
+built-in Slowloris mitigation.
+
+`set_max_buffer_size(n) -> Result<()>`: default 10 MiB; reserves capacity
+up-front (`try_reserve`), keeps the previous limit on failure.
+
+## Memory budget
+
+Payload buffers are sized from the declared `data_size` after validation
+against `max_buffer_size` — pre-allocation is an intentional performance
+trade-off. Worst-case memory ≈ `max_buffer_size × max_connections`
+(defaults: 10 MiB × 1024 ≈ 10 GiB). Tune both values for your deployment.
+
+## Security
+
+- TLS ≥ 1.2 explicitly pinned (client connector and server acceptor);
+  certificate validation ON by default; placeholder domain rejected before I/O
+- Platform TLS stack (`native-tls` / system OpenSSL via `tokio-native-tls`);
+  minimum supported OpenSSL **3.0.x / 1.1.1w+**; cipher-suite policy follows
+  the platform (native-tls does not expose cipher selection); rustls migration
+  is out of scope for 0.x (audit SM-07)
+- No protocol-level authentication, replay protection, or sequencing (audit
+  SM-09): TLS-only guarantees; on untrusted paths without TLS add nonces and
+  sequence numbers in the application layer
+- PKCS#12 password zeroization is the caller's responsibility (audit SM-08):
+  clear it after `set_secure` returns (e.g. `zeroize` crate)
+- No mutual TLS (client certificates): `native-tls` does not expose client
+  auth; tracked in `TODO.md` (rustls migration)
+- Connection accounting, rate limiting, per-IP limits are the **deployment's**
+  responsibility (firewall/LB), not the library's
+- Slowloris guidance: the only built-in mitigation is the `read_header`
+  timeout (60 s default) — lower it for untrusted networks
+- ACK withholding: waits for the mandatory 1-byte ACK are bounded by the
+  `read_ack` timeout (5 s default, configurable), so a non-conforming peer
+  cannot occupy a server task for the full `read_header` window
+- Keep-alive holds idle connections open indefinitely by design; drop the
+  client to release
+- Full policy and reporting: [SECURITY.md](SECURITY.md)
+
+## API reference
+
+### ClientTL
 
 ```rust
 impl ClientTL {
     pub fn new(address: String) -> Self
     pub fn set_max_buffer_size(&mut self, buffer_size: usize) -> Result<()>
     pub fn set_command_has_answer(&mut self, command_has_answer: bool)
-    pub fn set_timeout_config(&mut self, timeout_config: TimeoutConfig)
-    pub fn set_keep_alive(&mut self, enabled: bool)
-    pub async fn connect(&mut self) -> Result<(), Box<dyn Error + Send + Sync>>
-    pub async fn disconnect(&mut self) -> Result<(), Box<dyn Error + Send + Sync>>
-    pub async fn handle_message(&mut self, command: u32, request_data: &[u8]) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>>
-    pub async fn handle_message_with_no_answer(&mut self, command: u32, request_data: &[u8]) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>>
+    pub async fn set_keep_alive(&mut self, enabled: bool)
+    pub async fn set_timeout_config(&mut self, timeout_config: TimeoutConfig) -> Result<()>
+    pub fn timeout_config(&self) -> &TimeoutConfig
+    pub async fn connect(&mut self) -> Result<()>
+    pub async fn disconnect(&mut self) -> Result<()>
+    pub async fn handle_message(&mut self, command: u32, request_data: &[u8]) -> Result<Vec<u8>>
+    pub async fn handle_message_with_no_answer(&mut self, command: u32, request_data: &[u8]) -> Result<Vec<u8>>
+    // + Clone (shared connection and ping task)
 }
 ```
 
-### ClientTLS (TLS)
+### ClientTLS
 
 ```rust
 impl ClientTLS {
+    // same as ClientTL, plus:
+    pub fn danger_accept_invalid_certs(&mut self, accept_invalid_certs: bool)
+    pub fn set_domain(&mut self, domain: String)
+    // same as ClientTL:
     pub fn new(address: String) -> Self
     pub fn set_max_buffer_size(&mut self, buffer_size: usize) -> Result<()>
     pub fn set_command_has_answer(&mut self, command_has_answer: bool)
-    pub fn danger_accept_invalid_certs(&mut self, accept_invalid_certs: bool)
-    pub fn set_domain(&mut self, domain: String)
-    pub fn set_timeout_config(&mut self, timeout_config: TimeoutConfig)
-    pub fn set_keep_alive(&mut self, enabled: bool)
-    pub async fn connect(&mut self) -> Result<(), Box<dyn Error + Send + Sync>>
-    pub async fn disconnect(&mut self) -> Result<(), Box<dyn Error + Send + Sync>>
-    pub async fn handle_message(&mut self, command: u32, request_data: &[u8]) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>>
-    pub async fn handle_message_with_no_answer(&mut self, command: u32, request_data: &[u8]) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>>
+    pub async fn set_keep_alive(&mut self, enabled: bool)
+    pub async fn set_timeout_config(&mut self, timeout_config: TimeoutConfig) -> Result<()>
+    pub fn timeout_config(&self) -> &TimeoutConfig
+    pub async fn connect(&mut self) -> Result<()>
+    pub async fn disconnect(&mut self) -> Result<()>
+    pub async fn handle_message(&mut self, command: u32, request_data: &[u8]) -> Result<Vec<u8>>
+    pub async fn handle_message_with_no_answer(&mut self, command: u32, request_data: &[u8]) -> Result<Vec<u8>>
 }
 ```
 
-### ServerTL / ServerTLS
+### ServerTL
 
 ```rust
-impl<'a> ServerTL<'a> {
-    pub fn new(reader: ReadHalf<'a>, writer: WriteHalf<'a>) -> Self
+impl ServerTL {
+    pub fn new(reader: OwnedReadHalf, writer: OwnedWriteHalf) -> Self
     pub fn set_max_buffer_size(&mut self, max_buffer_size: usize) -> Result<()>
-    pub fn set_timeout_config(&mut self, timeout_config: TimeoutConfig)
+    pub fn set_timeout_config(&mut self, timeout_config: TimeoutConfig) -> Result<()>
     pub async fn read_command(&mut self) -> Result<Option<(u32, usize)>>
     pub async fn receive_data(&mut self, buf_size: usize) -> Result<Vec<u8>>
     pub async fn send_data(&mut self, status: u8, buf: Option<&[u8]>) -> Result<()>
+}
+// ServerTLS is the TLS counterpart (over a pinned TLS stream).
+```
+
+### Server
+
+```rust
+impl Server {
+    pub fn new(address: String, max_buffer_size: usize) -> Server
+    pub fn set_secure(&mut self, identity: &[u8], password: &str) -> Result<(), Box<dyn Error + Send + Sync>>
+    pub fn set_protocol_command_handler_factory<F>(&mut self, factory: F)
+    where F: Fn() -> Box<dyn ProtocolCommandHandler> + Send + Sync + 'static
+    pub fn set_max_connections(&mut self, max_connections: usize)
+    pub fn set_drain_timeout(&mut self, duration: Duration)
+    pub fn set_timeout_config(&mut self, timeout_config: TimeoutConfig) -> Result<()>
+    pub fn timeout_config(&self) -> &TimeoutConfig
+    pub fn shutdown(&self)
+    pub fn shutdown_handle(&self) -> watch::Sender<bool>
+    pub async fn run(&mut self) -> Result<(), Box<dyn Error + Send + Sync>>
+}
+
+// Note in this section: `Result` is `wagonet::Result<T, wagonet::Error>`; the
+// two `Box<dyn Error>` signatures are legacy and tracked in `TODO.md`.
+
+#[async_trait]
+pub trait ProtocolCommandHandler: Send + Sync + 'static {
+    async fn run(&mut self, command: u32, data: Vec<u8>) -> Result<(ResponseStatus, Vec<u8>)>;
 }
 ```
 
@@ -231,37 +395,51 @@ See [docs/architecture.md](docs/architecture.md) for:
 
 ## Examples
 
-See [examples/](examples/) directory:
-- `simple_client.rs` - Basic TCP client
-- `simple_server.rs` - Basic TCP server
-- `tls_client.rs` - TLS client with certificate validation
-- `tls_server.rs` - TLS server
-- `no_answer_mode.rs` - Fire-and-forget commands
+See [examples/](examples/) directory. Run any of them with
+`cargo run --example <name>`:
 
-## Security
+Transport level:
 
-- ⚠️ **Plain TCP is unencrypted.** `ClientTL` and `ServerTL` transmit all commands, payloads, and statuses in the clear. Use `ClientTLS`/`ServerTLS` (TLS mode) for confidentiality and integrity on untrusted networks.
-- TLS certificate validation **enabled by default** (`accept_invalid_certs: false`)
-- **Minimum TLS environment**: wagonet relies on the platform TLS stack (`native-tls` / system OpenSSL via `tokio-native-tls`); it does not vendor a TLS implementation. Minimum supported OpenSSL is **3.0.x / 1.1.1w+**. Cipher-suite and TLS-version policy follows platform defaults; wagonet does not enforce a minimum TLS version or cipher selection. A rustls migration is out of scope for 0.x (audit SM-07).
-- **No protocol-level authentication, replay protection, or sequencing**: the wire protocol provides none of these guarantees of its own; they are TLS-only (`ClientTLS`/`ServerTLS`). Applications on untrusted paths without TLS must add nonces and sequence numbers themselves (audit SM-09).
+- `simple_server` - Basic TCP server
+- `simple_client` - Basic TCP client
+- `tls_server` - TLS server
+- `tls_client` - TLS client with certificate validation
+- `no_answer_mode` - Fire-and-forget commands
+- `ping_example` - Application-level keep-alive pings over TCP
+- `ping_tls_example` - Application-level keep-alive pings over TLS
 
-- No secrets in logs (only fixed strings and error codes)
-- Bounded retries (no infinite loops)
-- No sensitive data in error messages
-- No secrets in codebase (verified by security audit)
-- Connection cleanup on error paths
+Framework:
+
+- `high_level_server` - Echo server on the `Server` framework with a custom `ProtocolCommandHandler`
+- `high_level_client` - Multiple requests over a single keep-alive connection
+- `shutdown_example` - Graceful shutdown via `shutdown()` / `shutdown_handle()`
+
+Protobuf payloads (`prost`):
+
+- `prost_server` - gRPC-like server with `prost`-encoded messages
+- `prost_client` - Protobuf encode/decode against `prost_server`
 
 ## Testing
 
 ```bash
 cargo test --all-targets
-# 6 test suites (62 tests passing):
-# - Unit tests (src/lib.rs): 36 tests
+# 6 test suites (66 tests passing):
+# - Unit tests (src/lib.rs): 40 tests
 # - Framework tests: 17 tests
 # - Integration tests: 5 tests
 # - Keep-alive tests: 3 tests
 # - Backward-compat tests: 2 tests (1 ignored)
 ```
+
+## MSRV
+
+Rust 1.85 or later (edition 2024)
+
+## Contributing + Code of Conduct + Security Policy
+
+- [Contributing](CONTRIBUTING.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Security Policy](SECURITY.md)
 
 ## License
 
@@ -271,4 +449,3 @@ Licensed under either of
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
 
 at your option.
-## Contributing
