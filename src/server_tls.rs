@@ -1,3 +1,8 @@
+//! TLS server handler for a single connection.
+//!
+//! Same API as `ServerTL` but operates over a TLS stream.
+//! The caller is responsible for the TLS handshake (via `tokio-native-tls` or similar).
+
 use async_trait::async_trait;
 use std::pin::Pin;
 use std::time::Duration;
@@ -203,6 +208,10 @@ impl<'a> ServerTLS<'a> {
         Ok(res_header)
     }
 
+    /// Receive up to `buf_size` bytes of payload data from the TLS stream.
+    ///
+    /// Returns `Err` if `buf_size` exceeds `max_buffer_size`, if the peer
+    /// disconnects mid-frame, or if the `read_data` timeout elapses.
     pub async fn receive_data(&mut self, buf_size: usize) -> Result<Vec<u8>> {
         if buf_size > self.max_buffer_size {
             return Err("Invalid data size".into());

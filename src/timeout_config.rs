@@ -1,3 +1,9 @@
+//! Timeout configuration values and defaults for wagonet connections.
+//!
+//! Defines `TimeoutConfig` (all per-connection deadline fields with defaults),
+//! `KeepAliveConfig` (OS-level TCP keep-alive), and the `DEFAULT_*` constants.
+//! Also provides `TimeoutConfig::validate` (client-side) and
+//! `TimeoutConfig::validate_server` (server-side).
 use std::time::Duration;
 
 use crate::{Error, Result};
@@ -16,6 +22,7 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_KEEP_ALIVE_TIME: Duration = Duration::from_secs(30);
 /// Default TCP keep-alive interval (between probes).
 pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Default interval for sending ping requests to keep the connection alive.
 pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Default timeout for writing ping responses.
 pub const DEFAULT_PING_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,14 +32,21 @@ pub const DEFAULT_MAX_CONNECT_RETRIES: u8 = 10;
 pub const DEFAULT_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Default overall deadline for the connect retry loop.
 pub const DEFAULT_CONNECT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Subtraction amount (1 second) applied when clamping ping_interval.
 pub const PING_CLAMP_SUBTRACTION: Duration = Duration::from_secs(1);
 /// Threshold for halving read_header instead of subtracting.
 pub const PING_CLAMP_HALVE_THRESHOLD: Duration = Duration::from_millis(200);
 /// Divisor for halving read_header when threshold is met.
 pub const PING_CLAMP_HALVE_DIVISOR: u32 = 2;
 #[derive(Debug, Clone)]
+/// Timeout configuration for a single connection.
+///
 pub struct TimeoutConfig {
+    /// Timeout for establishing a single TCP connection attempt.
+    /// Default: 10 seconds.
     pub connect: Duration,
+    /// Timeout for reading a request/response header.
+    /// Default: 60 seconds.
     pub read_header: Duration,
     /// Timeout for reading the 1-byte ACK frame a peer must return before a
     /// payload is streamed.
@@ -44,8 +58,14 @@ pub struct TimeoutConfig {
     /// `read_header` duration. Raise it only for very high-latency links.
     /// Default: 5 seconds.
     pub read_ack: Duration,
+    /// Timeout for reading response/request data payload.
+    /// Default: 60 seconds.
     pub read_data: Duration,
+    /// Timeout for writing data.
+    /// Default: 60 seconds.
     pub write: Duration,
+    /// Optional OS-level TCP keep-alive configuration.
+    /// Default: `None` (keep-alive disabled).
     pub keep_alive: Option<KeepAliveConfig>,
     /// Overall deadline for the connect retry loop.
     /// Default: 30 seconds.
@@ -58,9 +78,16 @@ pub struct TimeoutConfig {
     pub ping_interval: Duration,
 }
 
+/// Configuration for OS-level TCP keep-alive.
+///
+/// Applied when `keep_alive` is `Some(..)` and client keep-alive is enabled.
 #[derive(Debug, Clone)]
 pub struct KeepAliveConfig {
+    /// TCP keep-alive time (idle before first probe).
+    /// Default: 30 seconds.
     pub time: Duration,
+    /// TCP keep-alive interval (between probes).
+    /// Default: 10 seconds.
     pub interval: Duration,
 }
 

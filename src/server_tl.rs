@@ -1,3 +1,13 @@
+//! Plain TCP server handler for a single connection.
+//!
+//! Processes incoming requests using the custom binary protocol:
+//! - Reads command header (command + data_size)
+//! - Receives request data
+//! - Sends response header + optional response data
+//!
+//! Created per-connection from a split `TcpStream` (reader/writer halves).
+//! Does not manage the connection lifecycle - the caller handles `accept()` and spawning.
+
 use async_trait::async_trait;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

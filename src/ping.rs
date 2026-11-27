@@ -70,6 +70,7 @@ pub struct PingState {
 }
 
 impl PingState {
+    /// Create a new `PingState` with the given ping and timeout configuration.
     pub fn new(config: PingConfig, timeout_config: TimeoutConfig) -> Arc<Self> {
         Arc::new(Self {
             last_activity: Arc::new(Mutex::new(Instant::now())),

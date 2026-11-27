@@ -5,9 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.1] - 2026-11-28
+
+### Documentation
+
+- **Crate-level documentation corrections**: fixed the Quick Start example in `src/lib.rs` which called async `set_keep_alive` and `set_timeout_config` without `.await` (keep-alive was never enabled, config never applied); corrected the false claim that wagonet does not enforce a minimum TLS version (TLS 1.2 is pinned on both client connector and server acceptor); updated the stale timeout/feature list to include `read_ack`, `connect_total`, `ping_write`, `ping_interval`, plus the mandatory ACK flow control and the high-level `Server` framework.
+- **Added module and item documentation**: `//!` module docs for `client_tl`, `client_tls`, `server_tl`, `server_tls`, `protocol_structs`, and `timeout_config`; doc comments on previously undocumented public items across the public API.
+- **Enabled `#![warn(missing_docs)]`**: undocumented public items now fail CI via `cargo clippy --all-targets -- -D warnings`.
+
+### Fixed
+
+- **Removed dead commented-out License block** from `src/lib.rs` that rendered nowhere.
 
 ## [0.9.0] - 2026-11-27
+
 
 ### Security Fixes
 

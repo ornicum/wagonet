@@ -1,12 +1,7 @@
+#![warn(missing_docs)]
+
 //! wagonet - High-performance async TCP/TLS transport library with custom protocol.
 //!
-// # License
-// //
-// // Licensed under either of
-// // - MIT License ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
-// // - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
-// //   at your option.
-// //
 //! ## Architecture
 //!
 //! See [docs/architecture.md](https://github.com/ornicum/wagonet/blob/main/docs/architecture.md)
@@ -15,12 +10,18 @@
 //! ## Features
 //!
 //! - TCP and TLS transports with custom binary protocol
-//! - Configurable timeouts (connect, read_header, read_data, write)
+//! - Configurable timeouts (connect, connect_total, read_header, read_ack, read_data, write,
+//!   ping_write, ping_interval)
+//! - **Mandatory ACK flow control** on every frame boundary — neither side streams a payload
+//!   until the receiver has validated the declared `data_size` and acknowledged readiness.
 //! - **TCP keep-alive** via socket2 (configurable idle time, probe interval)
-//! - Secure TLS defaults (certificate validation enabled by default)
+//! - Application-level ping keep-alive (periodic empty requests to prevent server timeout)
+//! - Secure TLS defaults (certificate validation enabled by default, minimum TLS 1.2 pinned)
 //! - Symmetric client/server logic
 //! - No-answer mode for fire-and-forget commands
-//! - Configurable buffer limits (10 MB default)
+//! - Configurable buffer limits (10 MiB default)
+//! - High-level `Server` framework (`Server` + `ProtocolCommandHandler`) as the primary API
+//! - Clients implement `Clone`; clones share the connection and ping task
 //!
 //! ## Quick Start
 //!
@@ -31,14 +32,14 @@
 //! #[tokio::main]
 //! async fn main() -> wagonet::Result<()> {
 //!     let mut client = ClientTL::new("127.0.0.1:8080".to_string());
-//!     client.set_keep_alive(true);
+//!     client.set_keep_alive(true).await;
 //!     client.set_timeout_config(TimeoutConfig {
 //!         keep_alive: Some(KeepAliveConfig {
 //!             time: std::time::Duration::from_secs(60),
 //!             interval: std::time::Duration::from_secs(15),
 //!         }),
 //!         ..Default::default()
-//!     });
+//!     }).await?;
 //!
 //!     let response = client.handle_message(1, b"hello").await?;
 //!     println!("Response: {:?}", response);
@@ -48,8 +49,7 @@
 //!
 //! ## Minimum TLS environment
 //!
-//! wagonet relies on the platform TLS stack (`native-tls` / system OpenSSL via `tokio-native-tls`); it does not vendor a TLS implementation. Minimum supported OpenSSL is **3.0.x / 1.1.1w+**. Cipher-suite and TLS-version policy follows platform defaults; wagonet does not enforce a minimum TLS version or cipher selection. A rustls migration is out of scope for 0.x (audit SM-07).
-//!
+//! wagonet relies on the platform TLS stack (`native-tls` / system OpenSSL via `tokio-native-tls`); it does not vendor a TLS implementation. Minimum supported OpenSSL is **3.0.x / 1.1.1w+**. The minimum TLS version is pinned to **1.2** on both the client connector and the server acceptor; cipher-suite selection follows platform defaults (native-tls exposes no cipher API). A rustls migration is out of scope for 0.x (audit SM-07).
 use thiserror::Error;
 
 /// Unified error type for wagonet operations.
@@ -57,6 +57,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// I/O error (socket, TLS stream, etc.).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -74,7 +75,12 @@ pub enum Error {
 
     /// Buffer size exceeded configured limit.
     #[error("Buffer overflow: expected {expected}, limit {limit}")]
-    BufferOverflow { expected: usize, limit: usize },
+    BufferOverflow {
+        /// Declared `data_size` that exceeded the configured limit.
+        expected: usize,
+        /// Configured `max_buffer_size` limit in bytes.
+        limit: usize,
+    },
 
     /// Connection not established.
     #[error("Not connected")]
@@ -88,11 +94,19 @@ pub enum Error {
     /// Peer closed the connection in the middle of a frame
     /// (process crash, network cut, or protocol desync).
     #[error("connection closed by peer mid-frame: received {received} of {expected} bytes")]
-    ConnectionClosedMidFrame { received: usize, expected: usize },
+    ConnectionClosedMidFrame {
+        /// Bytes received before the peer closed the connection.
+        received: usize,
+        /// Bytes expected for the incomplete frame.
+        expected: usize,
+    },
 
     /// Response status indicates an error.
     #[error("Response error: status {status}")]
-    ResponseError { status: u8 },
+    ResponseError {
+        /// Response status byte that indicates the error.
+        status: u8,
+    },
 
     /// Invalid configuration.
     #[error("Invalid config: {0}")]

@@ -1,3 +1,12 @@
+//! Plain TCP client with connection reuse, ping keep-alive, and configurable timeouts.
+//!
+//! Use this when you need full control over the socket lifecycle and framing.
+//! For the high-level API, see [`crate::server::Server`] instead.
+//!
+//! # Features
+//! - **Application-level ping keep-alive**: periodic empty requests to prevent server timeout
+//! - **Configurable timeouts**: connect, read_header, read_data, write
+
 use socket2::SockRef;
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,3 +1,11 @@
+//! TLS client with connection reuse, ping keep-alive, certificate validation, and configurable timeouts.
+//!
+//! Use this when you need encrypted transport with full control over the socket lifecycle.
+//! Certificate validation is enabled by default; use `danger_accept_invalid_certs` only for testing.
+//!
+//! # Features
+//! - **TLS encryption** via `native-tls` / `tokio-native-tls`
+
 use native_tls::TlsConnector as NativeTlsConnector;
 use socket2::SockRef;
 use std::sync::Arc;
