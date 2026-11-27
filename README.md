@@ -2,8 +2,8 @@
 
 [![Crates.io](https://img.shields.io/crates/v/wagonet.svg)](https://crates.io/crates/wagonet)
 [![Documentation](https://docs.rs/wagonet/badge.svg)](https://docs.rs/wagonet)
-[![License](https://img.shields.io/crates/l/wagonet.svg)](https://github.com/ornicum/wagonet#license)
-[![Build Status](https://github.com/ornicum/wagonet/workflows/CI/badge.svg)](https://github.com/ornicum/wagonet/actions)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![Build Status](https://github.com/ornicum/wagonet/actions/workflows/ci.yml/badge.svg)](https://github.com/ornicum/wagonet/actions/workflows/ci.yml)
 
 wagonet is a **transport layer**, not a serialization framework. It replaces
 HTTP/2 in gRPC-style architectures with a lean request/response protocol over
@@ -423,9 +423,9 @@ Protobuf payloads (`prost`):
 
 ```bash
 cargo test --all-targets
-# 6 test suites (66 tests passing):
-# - Unit tests (src/lib.rs): 40 tests
-# - Framework tests: 17 tests
+# 6 test suites (75 tests passing):
+# - Unit tests (src/lib.rs): 48 tests
+# - Framework tests: 18 tests
 # - Integration tests: 5 tests
 # - Keep-alive tests: 3 tests
 # - Backward-compat tests: 2 tests (1 ignored)
@@ -433,7 +433,7 @@ cargo test --all-targets
 
 ## MSRV
 
-Rust 1.85 or later (edition 2024)
+Rust 1.88 or later (edition 2024)
 
 ## Contributing + Code of Conduct + Security Policy
 

@@ -24,19 +24,19 @@ were deliberately rejected.
 
 7. **Zero-copy payload API** — evaluate `bytes::Buf`-based send/receive variants to avoid the payload `Vec` copy (general audit §4.3). Must not regress the pre-allocation strategy, which is a deliberate design decision.
 
-8. **Benchmarks** — `criterion` throughput/latency suites in `benches/` (open_source_roadmap.md Phase 3).
+8. **Benchmarks** — `criterion` throughput/latency suites in `benches/`.
 
-9. **Feature flags** — optional TLS backend: `default = ["tls"]`, `tls = ["native-tls", "tokio-native-tls"]` (open_source_roadmap.md Phase 3).
+9. **Feature flags** — optional TLS backend: `default = ["tls"]`, `tls = ["native-tls", "tokio-native-tls"]`.
 
 10. **Contextual timeout errors** — `From<tokio::time::error::Elapsed>` maps every timeout to a generic message; audit call sites so each timeout error carries the operation context (input audit §3.5).
 
 11. **Typed errors for legacy `Box<dyn Error>` signatures** — `Server::run` and `Server::set_secure` still return `Box<dyn Error + Send + Sync>`; migrate to `wagonet::Error` in the next breaking release. The project convention is already "no new `Box<dyn Error>` in public signatures".
 
-12. **`wagonet::prelude`** — convenience re-export module (open_source_roadmap.md Phase 2).
+12. **`wagonet::prelude`** — convenience re-export module.
 
-13. **High-level client facade** — `call(command, data)` / `call_no_answer(command, data)` symmetric to the server framework (open_source_roadmap.md Phase 2).
+13. **High-level client facade** — `call(command, data)` / `call_no_answer(command, data)` symmetric to the server framework.
 
-14. **Observability hooks** — metrics for commands processed, errors, connection lifetime (open_source_roadmap.md Phase 3). Metrics only: connection accounting/rate limiting remain out of scope, they belong to the deployment.
+14. **Observability hooks** — metrics for commands processed, errors, connection lifetime. Metrics only: connection accounting/rate limiting remain out of scope, they belong to the deployment.
 
 15. **Full rustdoc coverage audit** — verify every public item has `///` docs before 1.0 (open TODO-list item).
 

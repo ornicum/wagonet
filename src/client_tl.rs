@@ -607,7 +607,6 @@ mod tests {
     use crate::request_header::RequestHeader;
     use crate::server_tl::ServerTL;
     use crate::timeout_config::TimeoutConfig;
-    use std::assert_matches;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -634,7 +633,7 @@ mod tests {
 
         // usize::MAX cannot be reserved; object must not be poisoned.
         let err = client.set_max_buffer_size(usize::MAX).unwrap_err();
-        assert_matches!(err, Error::Config(_));
+        assert!(matches!(err, Error::Config(_)));
 
         // State was not poisoned: a reasonable size still works.
         assert!(client.set_max_buffer_size(1024 * 1024).is_ok());
@@ -676,7 +675,7 @@ mod tests {
         let err = client.handle_message(42, b"hello").await.unwrap_err();
         let elapsed = started.elapsed();
 
-        assert_matches!(err, Error::Timeout(_));
+        assert!(matches!(err, Error::Timeout(_)));
         // Bounded by read_ack (200 ms), not by read_header (30 s).
         assert!(elapsed >= Duration::from_millis(200));
         assert!(elapsed < Duration::from_secs(5));
@@ -753,13 +752,13 @@ mod tests {
 
         let _ = server_handle.await;
 
-        assert_matches!(
+        assert!(matches!(
             result,
             Err(Error::ConnectionClosedMidFrame {
                 received: 5,
                 expected: 10
             })
-        );
+        ));
     }
 
     async fn run_mock_server_tl(
@@ -922,7 +921,7 @@ mod tests {
         };
 
         let result = config.validate();
-        assert_matches!(result, Err(Error::Config(_)));
+        assert!(matches!(result, Err(Error::Config(_))));
 
         // Test valid config
         let config = TimeoutConfig {
@@ -931,7 +930,7 @@ mod tests {
             ..Default::default()
         };
         let result = config.validate(); // Should not log warning
-        assert_matches!(result, Ok(_));
+        assert!(result.is_ok());
     }
 
     #[tokio::test]
@@ -972,7 +971,7 @@ mod tests {
             "connect took too long: {:?}",
             elapsed
         );
-        assert_matches!(result, Err(Error::Timeout(_)));
+        assert!(matches!(result, Err(Error::Timeout(_))));
     }
     #[tokio::test]
     async fn connect_stops_stale_ping_task() {

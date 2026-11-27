@@ -328,7 +328,6 @@ mod tests {
     use crate::request_header::RequestHeader;
     use crate::response_header::ResponseHeader;
     use crate::timeout_config::TimeoutConfig;
-    use std::assert_matches;
     use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -608,7 +607,7 @@ mod tests {
 
         // usize::MAX cannot be reserved; object must not be poisoned.
         let err = server.set_max_buffer_size(usize::MAX).unwrap_err();
-        assert_matches!(err, Error::Config(_));
+        assert!(matches!(err, Error::Config(_)));
 
         // State was not poisoned: a reasonable size still works.
         assert!(server.set_max_buffer_size(1024 * 1024).is_ok());

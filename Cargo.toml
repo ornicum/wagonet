@@ -2,7 +2,7 @@
 name = "wagonet"
 version = "0.9.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "High-performance async TCP/TLS transport library with custom protocol"
 repository = "https://github.com/ornicum/wagonet"
 documentation = "https://docs.rs/wagonet"
@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 keywords = ["tcp", "tls", "async", "transport", "protocol"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
-include = ["src/**/*", "examples/**/*", "LICENSE-MIT", "LICENSE-APACHE", "README.md", "docs/architecture.md"]
+include = ["src/**/*", "tests/**/*", "examples/**/*", "LICENSE-MIT", "LICENSE-APACHE", "README.md", "docs/architecture.md"]
 
 [workspace]
 
