@@ -68,6 +68,24 @@ jobs:
 
       - name: Verify package contents
         run: cargo package --list
+  diagrams:
+    name: mermaid diagrams
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # Hand-written pattern checks kept missing real syntax errors, so the
+      # diagrams are validated with mermaid's own parser instead.
+      - name: Install the mermaid parser
+        run: npm install --no-save --no-package-lock --no-audit --no-fund mermaid jsdom
+
+      - name: Validate every mermaid block
+        run: node .github/scripts/validate_mermaid.cjs
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest

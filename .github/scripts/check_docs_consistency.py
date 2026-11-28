@@ -230,12 +230,48 @@ def check_duplicate_headings() -> None:
                         seen[title] = start + offset
 
 
+# --------------------------------------------------------------------------
+# 6. Mermaid: syntax GitHub's renderer rejects outright.
+# --------------------------------------------------------------------------
+def check_mermaid() -> None:
+    for path in public_files():
+        if path.suffix != ".md":
+            continue
+        rel = path.relative_to(ROOT)
+        lines = read(path).splitlines()
+        inside = False
+        is_state = False
+        for n, line in enumerate(lines, 1):
+            if line.strip().startswith("```mermaid"):
+                inside, is_state = True, False
+                continue
+            if inside and line.strip().startswith("```"):
+                inside = False
+                continue
+            if not inside:
+                continue
+            if line.strip().startswith("stateDiagram"):
+                is_state = True
+            # `::` aborts the parse in any diagram type: the first colon opens
+            # the label and the second one ends it mid-token.
+            if "::" in line:
+                fail(f"{rel}:{n} mermaid label contains '::', which breaks the parser")
+            # In stateDiagram a transition label may not contain a second colon
+            # at all. Sequence diagrams are exempt: their message text may.
+            if is_state and "-->" in line and line.count(":") > 1:
+                fail(f"{rel}:{n} stateDiagram transition label contains an extra ':'")
+            # Inline HTML is rejected by this repo's mermaid tooling.
+            if re.search(r"</?[a-zA-Z][^>]*>", line):
+                fail(f"{rel}:{n} mermaid block contains inline HTML")
+
+
 def main() -> int:
     check_msrv()
     check_units()
     check_no_internal_refs()
     check_dead_examples()
     check_duplicate_headings()
+    check_mermaid()
 
     if failures:
         print(f"docs consistency: {len(failures)} violation(s)\n")

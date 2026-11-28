@@ -70,7 +70,7 @@ Component notes:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Created: ClientTL::new() / ClientTLS::new()
+    [*] --> Created: ClientTL / ClientTLS constructed
     Created --> Connecting: handle_message() or connect()
     Connecting --> Connected: TCP connect + optional TLS
     Connected --> Connected: keep_alive=true & handle_message()
@@ -123,7 +123,7 @@ sequenceDiagram
         Server->>ClientTL: response payload
     end
     alt ping (command = 0, data_size = 0)
-        Note right of Server: server auto-ACKs with status = 1; returns Ok(None)
+        Note right of Server: server auto-ACKs with status = 1, returns Ok(None)
     else no-answer mode (command_has_answer = false)
         Note right of Server: 1-byte default header, no payload
     end
@@ -135,17 +135,17 @@ Status codes: reference `ResponseStatus` (0 = Unknown, 1 = Ok, 2 = Finish — cl
 
 ```mermaid
 flowchart TD
-    Start[handle_message called] --> Connected{keep_alive && stream.is_some?}
-    Connected -->|Yes| Reuse[Reuse existing connection]
-    Connected -->|No| Connect[connect()]
-    Reuse --> SendRecv[try_send_receive]
+    Start["handle_message called"] --> Connected{"keep_alive && stream.is_some?"}
+    Connected -->|Yes| Reuse["Reuse existing connection"]
+    Connected -->|No| Connect["connect()"]
+    Reuse --> SendRecv["try_send_receive"]
     Connect --> SendRecv
-    SendRecv --> Success{OK?}
-    Success -->|Yes| Return[Return response]
-    Success -->|No| Error[Return error]
+    SendRecv --> Success{"OK?"}
+    Success -->|Yes| Return["Return response"]
+    Success -->|No| Error["Return error"]
 
-    subgraph Note[No built-in retry]
-    RetryNote[Note: No built-in retry; caller responsibility]
+    subgraph NoRetry["No built-in retry"]
+    RetryNote["Retrying is the caller's responsibility"]
     end
 ```
 

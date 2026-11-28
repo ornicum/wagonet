@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Mermaid diagrams in `docs/architecture.md` failed to render on GitHub.**
+  Three separate syntax errors, each fatal to its diagram:
+  - `[*] --> Created: ClientTL::new()` in the lifecycle `stateDiagram-v2` — a
+    transition label ends at the first colon, so `::` aborted the parse.
+  - a `;` inside a `Note` in the request/response `sequenceDiagram` — `;` is a
+    statement separator, so the remainder of the note was parsed as a new
+    statement and the diagram failed.
+  - unquoted parentheses in `flowchart` node labels, e.g. `Connect[connect()]`
+    and `RetryNote[Note: ...; ...]`. Every label in that flowchart is now
+    quoted, which is the form that tolerates parentheses, colons and
+    semicolons.
+
+### Added
+
+- **`.github/scripts/validate_mermaid.cjs`** — validates every mermaid block in
+  the published markdown with mermaid's own parser rather than pattern matching,
+  and runs in CI as the `mermaid diagrams` job. Pattern checks had already
+  missed all three errors above, so the parser is now the authority. With no
+  arguments it scans every published markdown file, so diagrams added later are
+  covered without editing CI; internal working documents are excluded.
+- `.gitignore`: `node_modules/`, used only by the local diagram validator.
+
 ## [0.9.3] - 2026-11-28
 
 ### Fixed
