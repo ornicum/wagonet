@@ -24,6 +24,9 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
+      - name: Docs consistency guards
+        run: python3 .github/scripts/check_docs_consistency.py
+
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
@@ -66,12 +69,21 @@ jobs:
       - name: Verify package contents
         run: cargo package --list
   msrv:
-    name: MSRV (1.88)
+    name: MSRV
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@1.88
+      # Cargo.toml `rust-version` is the single source of truth for the MSRV.
+      # Deriving the toolchain from it means the job cannot silently drift away
+      # from the declared value.
+      - name: Read the declared MSRV from Cargo.toml
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
 
       - uses: Swatinem/rust-cache@v2
 

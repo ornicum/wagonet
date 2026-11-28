@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-11-28
+
+### Fixed
+
+- **`ClientTL` doc example did nothing.** It called the `async fn` setters
+  `set_keep_alive` and `set_timeout_config` without `.await`, so both futures
+  were created and immediately dropped: keep-alive was never enabled and the
+  timeout configuration was never applied. The block is `rust,no_run`, so it
+  still compiled and the defect was invisible to `cargo test --doc`.
+- **`ClientTLS` doc example discarded its `Result`.** `set_timeout_config(…).await;`
+  was missing the `?`, so a rejected configuration was silently ignored instead
+  of propagated.
+- **Duplicated `# Features` block in the `ClientTL` rustdoc**, which rendered the
+  same list twice on docs.rs.
+
+### Documentation
+
+- Corrected the stale timeout field lists on `ClientTL`, `ClientTLS` and their
+  `set_timeout_config` methods: `read_ack`, `connect_total`, `ping_write` and
+  `ping_interval` were missing.
+- `docs/architecture.md` usage example listed all nine `TimeoutConfig` fields
+  with values identical to their defaults, teaching nothing and implying every
+  field must be set. It now overrides only what matters via
+  `..Default::default()`, keeps `ping_interval < read_header` satisfied, and
+  distinguishes the application-level ping from OS-level TCP keep-alive.
+- `docs/architecture.md` usage example showed only a client, with the server
+  side deferred to a cross-reference. It now shows the high-level `Server`
+  example first — including the synchronous, `validate_server`-checked
+  `Server::set_timeout_config` — followed by the client.
+- Documented that `ProtocolCommandHandler` is an `async_trait` which wagonet does
+  **not** re-export, so a `async-trait` dependency is required in the consumer's
+  own `Cargo.toml`. Without this note the high-level server example fails to
+  compile with `unresolved import async_trait`. Noted in both `README.md` and
+  `docs/architecture.md`.
+- Unit corrected from "10 MB" to **10 MiB** in seven places across `src/`,
+  matching `README.md`, `SECURITY.md` and `docs/architecture.md`.
+
+### Added
+
+- **Docs consistency guards** (`.github/scripts/check_docs_consistency.py`, run
+  by the CI `check` job). Every defect fixed in this release was a *copy* of a
+  fact drifting away from its source, so the duplicates are now enforced rather
+  than merely corrected once. The guards fail the build on: an MSRV in
+  `README.md` or `CONTRIBUTING.md` that disagrees with `rust-version` in
+  `Cargo.toml`; a hardcoded Rust toolchain in CI; `MB` where the value is
+  `10 MiB`; a doc example calling `set_keep_alive` / `set_timeout_config` /
+  `set_max_buffer_size` that ends in a bare `;`, silently dropping the future or
+  the `Result`; a heading duplicated inside one doc block; and any reference to
+  an internal-only file from a published file.
+
+### Changed
+
+- **Duplicated documentation removed so each fact has one source of truth.**
+  `docs/architecture.md` no longer reproduces the `TimeoutConfig` struct and the
+  twelve `DEFAULT_*` values — those live in the `timeout_config` rustdoc, with
+  the reader-facing table in `README.md`. The `# Features` lists on `ClientTL`
+  and `ClientTLS` no longer enumerate timeout fields (they went stale twice);
+  the crate-root feature list no longer restates field names or numeric
+  defaults; the OpenSSL support matrix is stated once, in `SECURITY.md`.
+- The CI `msrv` job now reads the toolchain version from `Cargo.toml`
+  (`rust-version`) instead of hardcoding it, so the declared MSRV and the
+  verified MSRV can no longer diverge.
+
+Documentation and CI only: no API or behaviour change.
+
 ## [0.9.2] - 2026-11-28
 
 ### Documentation

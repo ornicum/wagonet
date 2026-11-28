@@ -161,82 +161,108 @@ flowchart TD
 
 ### TimeoutConfig / KeepAliveConfig
 
-```rust
-pub struct KeepAliveConfig {
-    pub time: Duration,      // default: 30s
-    pub interval: Duration,  // default: 10s
-}
-
-pub struct TimeoutConfig {
-    pub connect: Duration,
-    pub read_header: Duration,
-    /// Timeout for reading the 1-byte ACK frame a peer must return before a
-    /// payload is streamed.
-    ///
-    /// The ACK is a mandatory step of the wire protocol and is produced by the
-    /// receiver as soon as it has validated the declared `data_size`, so this
-    /// window is deliberately much shorter than `read_header`: a peer that
-    /// withholds the ACK would otherwise tie up the task for the whole
-    /// `read_header` duration. Raise it only for very high-latency links.
-    /// Default: 5 seconds.
-    pub read_ack: Duration,
-    pub read_data: Duration,
-    pub write: Duration,
-    pub keep_alive: Option<KeepAliveConfig>,
-    /// Overall deadline for the connect retry loop.
-    /// Default: 30 seconds.
-    pub connect_total: Duration,
-    /// Timeout for writing ping responses.
-    /// Default: 5 seconds.
-    pub ping_write: Duration,
-    /// Interval for sending ping requests to keep the connection alive.
-    /// Default: 30 seconds. Must be less than read_header to be effective.
-    pub ping_interval: Duration,
-}
-```
-
-Defaults match `src/timeout_config.rs`:
-- `DEFAULT_CONNECT_TIMEOUT`: 10 s
-- `DEFAULT_READ_HEADER_TIMEOUT`: 60 s
-- `DEFAULT_READ_ACK_TIMEOUT`: 5 s
-- `DEFAULT_READ_DATA_TIMEOUT`: 60 s
-- `DEFAULT_WRITE_TIMEOUT`: 60 s
-- `DEFAULT_KEEP_ALIVE_TIME`: 30 s
-- `DEFAULT_KEEP_ALIVE_INTERVAL`: 10 s
-- `DEFAULT_PING_INTERVAL`: 30 s
-- `DEFAULT_PING_WRITE_TIMEOUT`: 5 s
-- `DEFAULT_MAX_CONNECT_RETRIES`: 10
-- `DEFAULT_CONNECT_RETRY_DELAY`: 1 s
-- `DEFAULT_CONNECT_TOTAL_TIMEOUT`: 30 s
+The field list, the defaults and the per-field rationale live in exactly one
+place: the `TimeoutConfig` rustdoc in `src/timeout_config.rs`, rendered on
+docs.rs. The default table for readers is in `README.md` under
+**Configuration**. Neither is repeated here on purpose — duplicated lists are
+what drift out of sync with the code.
 
 Validation is side-aware. `TimeoutConfig::validate()` is used by clients and
 enforces the zero-deadline checks plus `ping_interval < read_header`.
 `TimeoutConfig::validate_server()` is used by `ServerTL` / `ServerTLS` and
 enforces only the zero-deadline checks: a server never initiates pings and never
 dials out, so `ping_interval`, `connect` and `connect_total` do not apply to it.
+
 ### Usage Example
 
-```rust
-let mut client = ClientTL::new("127.0.0.1:8080".to_string());
-client.set_keep_alive(true).await;
-client.set_timeout_config(TimeoutConfig {
-    connect: Duration::from_secs(10),
-    read_header: Duration::from_secs(60),
-    read_ack: Duration::from_secs(5),
-    read_data: Duration::from_secs(60),
-    write: Duration::from_secs(60),
-    keep_alive: Some(KeepAliveConfig {
-        time: Duration::from_secs(60),
-        interval: Duration::from_secs(15),
-    }),
-    connect_total: Duration::from_secs(30),
-    ping_write: Duration::from_secs(5),
-    ping_interval: Duration::from_secs(30),
-}).await?;
+List only the fields you actually want to change; everything else keeps its
+default through `..Default::default()`.
 
-// Multiple requests reuse same connection
-let resp1 = client.handle_message(1, b"hello").await?;
-let resp2 = client.handle_message(2, b"world").await?;
+**Server** — the high-level framework. `Server::set_timeout_config` is
+synchronous and validates with `TimeoutConfig::validate_server`, so a strict
+`read_header` needs no `ping_interval`: a server never initiates pings.
+`ProtocolCommandHandler` is an `async_trait`, and wagonet does not re-export it,
+so your own `Cargo.toml` needs `async-trait = "0.1"` alongside `wagonet`.
+
+```rust
+use async_trait::async_trait;
+use wagonet::protocol_structs::ResponseStatus;
+use wagonet::{ProtocolCommandHandler, Result, Server, TimeoutConfig};
+use std::time::Duration;
+
+struct EchoHandler;
+
+#[async_trait]
+impl ProtocolCommandHandler for EchoHandler {
+    // `command == 0` is the keep-alive ping; the transport answers it
+    // automatically, so it never reaches this method.
+    async fn run(&mut self, command: u32, data: Vec<u8>) -> Result<(ResponseStatus, Vec<u8>)> {
+        match command {
+            1 => Ok((ResponseStatus::Ok, data)), // echo the payload back
+            _ => Err(format!("unknown command: {command}").into()),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut server = Server::new("127.0.0.1:8080".to_string(), 10 * 1024 * 1024);
+    server.set_protocol_command_handler_factory(|| Box::new(EchoHandler));
+
+    // Stricter header read on an untrusted network (Slowloris mitigation).
+    // Rejected with Error::Config if unusable; the previous config survives.
+    server.set_timeout_config(TimeoutConfig {
+        read_header: Duration::from_secs(10),
+        ..Default::default()
+    })?;
+
+    server.run().await
+}
+```
+
+The same configuration applies at the transport level:
+`ServerTL::set_timeout_config` and `ServerTLS::set_timeout_config` are
+synchronous and validated identically.
+
+**Client** — connect and call. `ClientTL::set_timeout_config` is `async` and
+validates with `TimeoutConfig::validate`, which additionally enforces
+`ping_interval < read_header`.
+
+```rust
+use wagonet::{ClientTL, KeepAliveConfig, TimeoutConfig};
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> wagonet::Result<()> {
+    let mut client = ClientTL::new("127.0.0.1:8080".to_string());
+
+    // Application-level keep-alive: a background task pings the server every
+    // `ping_interval` so an idle connection is not dropped by the server's
+    // `read_header` timeout. Unrelated to the OS-level TCP keep-alive below.
+    client.set_keep_alive(true).await;
+
+    client.set_timeout_config(TimeoutConfig {
+        // Budget for reading a response header; the client's own `read_ack`
+        // (5 s by default) bounds the wait for the server's request ACK.
+        read_header: Duration::from_secs(10),
+        // Must stay below `read_header`; `TimeoutConfig::with_ping_interval()`
+        // clamps it automatically if you would rather not compute it.
+        ping_interval: Duration::from_secs(5),
+        // OS-level TCP keep-alive probes (TCP_KEEPIDLE / TCP_KEEPINTVL).
+        keep_alive: Some(KeepAliveConfig {
+            time: Duration::from_secs(60),
+            interval: Duration::from_secs(15),
+        }),
+        ..Default::default()
+    }).await?;
+
+    // Multiple requests reuse the same connection.
+    let resp1 = client.handle_message(1, b"hello").await?;
+    let resp2 = client.handle_message(2, b"world").await?;
+    println!("{} bytes, then {} bytes", resp1.len(), resp2.len());
+
+    client.disconnect().await
+}
 ```
 
 ## Security Considerations

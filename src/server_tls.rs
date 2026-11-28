@@ -48,7 +48,7 @@ impl<'a> ServerTLS<'a> {
         }
     }
 
-    /// Set maximum buffer size for incoming request data (default: 10 MB).
+    /// Set maximum buffer size for incoming request data (default: 10 MiB).
     /// Values <= 0 reset to default.
     ///
     /// The buffer is reserved in a single allocation when this is called.

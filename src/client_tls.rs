@@ -1,10 +1,11 @@
-//! TLS client with connection reuse, ping keep-alive, certificate validation, and configurable timeouts.
+//! TLS client with connection reuse, ping keep-alive, certificate validation,
+//! and configurable timeouts.
 //!
-//! Use this when you need encrypted transport with full control over the socket lifecycle.
-//! Certificate validation is enabled by default; use `danger_accept_invalid_certs` only for testing.
-//!
-//! # Features
-//! - **TLS encryption** via `native-tls` / `tokio-native-tls`
+//! Use this when you need encrypted transport with full control over the socket
+//! lifecycle. Certificate validation is enabled by default and `set_domain()` is
+//! required for SNI; `danger_accept_invalid_certs` is for testing only.
+//! Per-connection deadlines are configured with
+//! [`crate::timeout_config::TimeoutConfig`].
 
 use native_tls::TlsConnector as NativeTlsConnector;
 use socket2::SockRef;
@@ -25,17 +26,15 @@ use crate::timeout_config::{
     DEFAULT_CONNECT_RETRY_DELAY, DEFAULT_MAX_CONNECT_RETRIES, TimeoutConfig,
 };
 
-/// TLS client with connection reuse, ping keep-alive, certificate validation, and configurable timeouts.
+/// TLS client with connection reuse, ping keep-alive, certificate validation,
+/// and configurable timeouts.
 ///
-/// # Features
-/// - **TLS encryption** via `native-tls` / `tokio-native-tls`
-/// - **Certificate validation enabled by default** (`accept_invalid_certs: false`)
-/// - **SNI support** via `set_domain()` (required for certificate verification)
-/// - **Application-level ping keep-alive**: periodic empty requests to prevent server timeout
-/// - **Configurable timeouts**: connect, read_header, read_data, write
-/// - **TCP keep-alive**: OS-level probes via `socket2`
-/// - **No-answer mode**: fire-and-forget commands via `set_command_has_answer(false)`
-/// - **Buffer protection**: configurable max buffer size (default 10 MB)
+/// TLS is provided by `native-tls` / `tokio-native-tls` with certificate
+/// validation enabled by default (`accept_invalid_certs: false`) and SNI set via
+/// [`ClientTLS::set_domain`]. Also supports application-level ping keep-alive,
+/// OS-level TCP keep-alive probes via `socket2`, no-answer mode, and a validated
+/// buffer limit. See [`TimeoutConfig`] for every configurable deadline and its
+/// default.
 ///
 /// # Example
 /// ```rust,no_run
@@ -52,15 +51,20 @@ use crate::timeout_config::{
 ///     // For self-signed certs in development only:
 ///     // client.danger_accept_invalid_certs(true);
 ///
+///     // Application-level keep-alive (ping task); unrelated to the OS-level
+///     // TCP keep-alive configured below.
 ///     client.set_keep_alive(true).await;
+///
+///     // Override only what you need; every other field keeps its default.
 ///     client.set_timeout_config(TimeoutConfig {
+///         // OS-level TCP keep-alive probes (TCP_KEEPIDLE / TCP_KEEPINTVL).
 ///         keep_alive: Some(KeepAliveConfig {
 ///             time: Duration::from_secs(60),
 ///             interval: Duration::from_secs(15),
 ///         }),
 ///         ping_interval: Duration::from_secs(30),
 ///         ..Default::default()
-///     }).await;
+///     }).await?;
 ///
 ///     let response = client.handle_message(1, b"hello").await?;
 ///     println!("Response: {:?}", String::from_utf8_lossy(&response));
@@ -139,7 +143,7 @@ impl ClientTLS {
         }
     }
 
-    /// Set maximum buffer size for incoming responses (default: 10 MB).
+    /// Set maximum buffer size for incoming responses (default: 10 MiB).
     /// Values <= 0 reset to default.
     ///
     /// The buffer is reserved in a single allocation when this is called.
@@ -224,7 +228,8 @@ impl ClientTLS {
         config.enabled = enabled && config.interval > Duration::ZERO;
     }
 
-    /// Set timeout configuration (connect, read_header, read_data, write, keep_alive, ping_interval).
+    /// Set the timeout configuration. See [`TimeoutConfig`] for every field and
+    /// its default.
     pub async fn set_timeout_config(&mut self, timeout_config: TimeoutConfig) -> Result<()> {
         // Use builder to automatically clamp ping_interval
         let config = timeout_config

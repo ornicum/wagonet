@@ -44,6 +44,9 @@ wagonet = "0.9"
 
 ### High-level server
 
+`ProtocolCommandHandler` is an `async_trait`, and wagonet does not re-export it —
+so this example also needs `async-trait = "0.1"` in your `Cargo.toml`.
+
 ```rust
 use async_trait::async_trait;
 use wagonet::protocol_structs::ResponseStatus;

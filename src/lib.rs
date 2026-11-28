@@ -9,19 +9,19 @@
 //!
 //! ## Features
 //!
-//! - TCP and TLS transports with custom binary protocol
-//! - Configurable timeouts (connect, connect_total, read_header, read_ack, read_data, write,
-//!   ping_write, ping_interval)
+//! - TCP and TLS transports with a custom binary protocol
 //! - **Mandatory ACK flow control** on every frame boundary — neither side streams a payload
-//!   until the receiver has validated the declared `data_size` and acknowledged readiness.
-//! - **TCP keep-alive** via socket2 (configurable idle time, probe interval)
-//! - Application-level ping keep-alive (periodic empty requests to prevent server timeout)
-//! - Secure TLS defaults (certificate validation enabled by default, minimum TLS 1.2 pinned)
+//!   until the receiver has validated the declared `data_size` and acknowledged readiness
+//! - High-level `Server` framework (`Server` + `ProtocolCommandHandler`) as the primary API,
+//!   plus a transport-level API for full control over the socket lifecycle
 //! - Matching plain-TCP and TLS variants of every type (`ClientTL`/`ClientTLS`,
 //!   `ServerTL`/`ServerTLS`) with the same API
-//! - No-answer mode for fire-and-forget commands
-//! - Configurable buffer limits (10 MiB default)
-//! - High-level `Server` framework (`Server` + `ProtocolCommandHandler`) as the primary API
+//! - Application-level ping keep-alive, optional OS-level TCP keep-alive, and no-answer
+//!   (fire-and-forget) mode
+//! - Per-connection deadlines and a buffer limit validated before allocation — every field
+//!   and default is documented in [`timeout_config`]
+//! - Secure TLS defaults: certificate validation on, minimum protocol version pinned
+//!   (see `SECURITY.md` for the threat model and platform requirements)
 //! - Clients implement `Clone`; clones share the connection and ping task
 //!
 //! ## Quick Start
@@ -85,7 +85,12 @@
 //!
 //! ## Minimum TLS environment
 //!
-//! wagonet relies on the platform TLS stack (`native-tls` / system OpenSSL via `tokio-native-tls`); it does not vendor a TLS implementation. Minimum supported OpenSSL is **3.0.x / 1.1.1w+**. The minimum TLS version is pinned to **1.2** on both the client connector and the server acceptor; cipher-suite selection follows platform defaults (native-tls exposes no cipher API). A rustls migration is out of scope for 0.x (audit SM-07).
+//! wagonet relies on the platform TLS stack (`native-tls` / system OpenSSL via
+//! `tokio-native-tls`); it does not vendor a TLS implementation. The minimum
+//! protocol version is pinned to TLS 1.2 on both the client connector and the
+//! server acceptor, while cipher-suite policy follows the platform. Supported
+//! OpenSSL versions, the caller's responsibilities and the full threat model are
+//! in `SECURITY.md`.
 use thiserror::Error;
 
 /// Unified error type for wagonet operations.

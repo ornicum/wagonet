@@ -1,11 +1,12 @@
-//! Plain TCP client with connection reuse, ping keep-alive, and configurable timeouts.
+//! Plain TCP client with connection reuse, ping keep-alive, and configurable
+//! timeouts.
 //!
 //! Use this when you need full control over the socket lifecycle and framing.
-//! For the high-level API, see [`crate::server::Server`] instead.
+//! For the high-level API, see [`crate::server::Server`]. Per-connection
+//! deadlines are configured with [`crate::timeout_config::TimeoutConfig`].
 //!
-//! # Features
-//! - **Application-level ping keep-alive**: periodic empty requests to prevent server timeout
-//! - **Configurable timeouts**: connect, read_header, read_data, write
+//! ⚠️ **Plain TCP is unencrypted.** Use [`crate::client_tls::ClientTLS`] on
+//! untrusted networks.
 
 use socket2::SockRef;
 use std::sync::Arc;
@@ -25,25 +26,17 @@ use crate::timeout_config::{
 };
 use crate::{Error, Result};
 
-/// Plain TCP client with connection reuse, ping keep-alive, and configurable timeouts.
+/// Plain TCP client with connection reuse, ping keep-alive, and configurable
+/// timeouts.
 ///
-/// # Features
-/// - **Application-level ping keep-alive**: periodic empty requests to prevent server timeout
-/// - **Configurable timeouts**: connect, read_header, read_data, write
-/// - **TCP keep-alive**: OS-level probes via `socket2` (idle time, interval)
-/// - **No-answer mode**: fire-and-forget commands via `set_command_has_answer(false)`
-/// - **Buffer protection**: configurable max buffer size (default 10 MB)
+/// Capabilities: application-level ping keep-alive, OS-level TCP keep-alive
+/// probes via `socket2`, no-answer (fire-and-forget) mode, and a validated
+/// buffer limit. See [`TimeoutConfig`] for every configurable deadline and its
+/// default.
 ///
 /// ⚠️ **Plain TCP is unencrypted.** All commands, payloads, and statuses are transmitted
 /// in the clear. Use `ClientTLS` (TLS mode) for confidentiality and integrity on
 /// untrusted networks.
-///
-/// # Features
-/// - **Application-level ping keep-alive**: periodic empty requests to prevent server timeout
-/// - **Configurable timeouts**: connect, read_header, read_data, write
-/// - **TCP keep-alive**: OS-level probes via `socket2` (idle time, interval)
-/// - **No-answer mode**: fire-and-forget commands via `set_command_has_answer(false)`
-/// - **Buffer protection**: configurable max buffer size (default 10 MB)
 ///
 /// # Example
 /// ```rust,no_run
@@ -53,15 +46,22 @@ use crate::{Error, Result};
 /// #[tokio::main]
 /// async fn main() -> wagonet::Result<()> {
 ///     let mut client = ClientTL::new("127.0.0.1:8080".to_string());
-///     client.set_keep_alive(true);
+///
+///     // Application-level keep-alive: a background task pings the server so an
+///     // idle connection is not dropped by its `read_header` timeout. This is
+///     // unrelated to the OS-level TCP keep-alive configured below.
+///     client.set_keep_alive(true).await;
+///
+///     // Override only what you need; every other field keeps its default.
 ///     client.set_timeout_config(TimeoutConfig {
+///         // OS-level TCP keep-alive probes (TCP_KEEPIDLE / TCP_KEEPINTVL).
 ///         keep_alive: Some(KeepAliveConfig {
 ///             time: Duration::from_secs(60),
 ///             interval: Duration::from_secs(15),
 ///         }),
 ///         ping_interval: Duration::from_secs(30),
 ///         ..Default::default()
-///     });
+///     }).await?;
 ///
 ///     let response = client.handle_message(1, b"hello").await?;
 ///     println!("Response: {:?}", String::from_utf8_lossy(&response));
@@ -124,7 +124,7 @@ impl ClientTL {
         }
     }
 
-    /// Set maximum buffer size for incoming responses (default: 10 MB).
+    /// Set maximum buffer size for incoming responses (default: 10 MiB).
     /// Values <= 0 reset to default.
     ///
     /// The buffer is reserved in a single allocation when this is called.
@@ -187,7 +187,8 @@ impl ClientTL {
         let mut config = config_arc.lock().await;
         config.enabled = enabled && config.interval > Duration::ZERO;
     }
-    /// Set timeout configuration (connect, read_header, read_data, write, keep_alive, ping_interval).
+    /// Set the timeout configuration. See [`TimeoutConfig`] for every field and
+    /// its default.
     pub async fn set_timeout_config(&mut self, timeout_config: TimeoutConfig) -> Result<()> {
         let config = timeout_config
             .clone()

@@ -79,7 +79,7 @@ pub struct Server {
 impl Server {
     /// Create a new server that will bind to `address` (e.g. `"127.0.0.1:8080"`)
     /// with the given maximum request payload size in bytes (0 falls back to the
-    /// library default of 10 MB).
+    /// library default of 10 MiB).
     ///
     /// No listener is created until `Self::run` is awaited, so a
     /// `ProtocolCommandHandler` factory must be configured via

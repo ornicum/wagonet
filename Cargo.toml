@@ -1,6 +1,6 @@
 [package]
 name = "wagonet"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2024"
 rust-version = "1.88"
 description = "High-performance async TCP/TLS transport library with custom protocol"
