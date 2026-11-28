@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- stable Rust >= **1.85** (edition 2024)
+- stable Rust >= **1.88** (edition 2024) — matches `rust-version` in `Cargo.toml` and the MSRV job in CI
 
 ## Required Checks Before Submitting a PR
 

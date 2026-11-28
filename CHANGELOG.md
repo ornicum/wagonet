@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.9.2] - 2026-11-28
+
+### Documentation
+
+- **Crate-level Quick Start rewritten.** The docs.rs front page showed only a
+  client connecting to `127.0.0.1:8080`, with no server defined anywhere on the
+  page, so the example could not be run as written. It also opened with timeout
+  and keep-alive configuration boilerplate before the first request. The Quick
+  Start now shows the high-level `Server` framework first — the primary API —
+  followed by a minimal client, and points at the `timeout_config` module instead
+  of inlining configuration.
+- Clarified that `set_keep_alive` enables the **application-level ping task**,
+  which is distinct from OS-level TCP keep-alive (`KeepAliveConfig`); the two were
+  previously shown together without distinction.
+- Replaced the vague "symmetric client/server logic" feature bullet with the
+  actual guarantee: every type has matching plain-TCP and TLS variants
+  (`ClientTL`/`ClientTLS`, `ServerTL`/`ServerTLS`) sharing the same API.
+- `CONTRIBUTING.md`: corrected the stated MSRV from 1.85 to **1.88**. The old
+  value contradicted `Cargo.toml`, `README.md` and the CI MSRV job, and a
+  contributor following it would hit `E0658` errors from `let`-chains.
+
+Documentation-only release: no API or behaviour change.
+
 ## [0.9.1] - 2026-11-28
 
 ### Documentation

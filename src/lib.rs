@@ -17,7 +17,8 @@
 //! - **TCP keep-alive** via socket2 (configurable idle time, probe interval)
 //! - Application-level ping keep-alive (periodic empty requests to prevent server timeout)
 //! - Secure TLS defaults (certificate validation enabled by default, minimum TLS 1.2 pinned)
-//! - Symmetric client/server logic
+//! - Matching plain-TCP and TLS variants of every type (`ClientTL`/`ClientTLS`,
+//!   `ServerTL`/`ServerTLS`) with the same API
 //! - No-answer mode for fire-and-forget commands
 //! - Configurable buffer limits (10 MiB default)
 //! - High-level `Server` framework (`Server` + `ProtocolCommandHandler`) as the primary API
@@ -25,27 +26,62 @@
 //!
 //! ## Quick Start
 //!
+//! Server — implement [`ProtocolCommandHandler`], register a factory, run.
+//! The factory is invoked once per connection, so handler state is private to
+//! that connection.
+//!
 //! ```rust,no_run
-//! use wagonet::{ClientTL, timeout_config::{TimeoutConfig, KeepAliveConfig}};
-//! use std::time::Duration;
+//! use async_trait::async_trait;
+//! use wagonet::protocol_structs::ResponseStatus;
+//! use wagonet::{ProtocolCommandHandler, Result, Server};
+//!
+//! struct EchoHandler;
+//!
+//! #[async_trait]
+//! impl ProtocolCommandHandler for EchoHandler {
+//!     // `command == 0` is the keep-alive ping: the transport answers it
+//!     // automatically, so it never reaches this method.
+//!     async fn run(&mut self, command: u32, data: Vec<u8>) -> Result<(ResponseStatus, Vec<u8>)> {
+//!         match command {
+//!             1 => Ok((ResponseStatus::Ok, data)), // echo the payload back
+//!             _ => Err(format!("unknown command: {command}").into()),
+//!         }
+//!     }
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//!     let mut server = Server::new("127.0.0.1:8080".to_string(), 10 * 1024 * 1024);
+//!     server.set_protocol_command_handler_factory(|| Box::new(EchoHandler));
+//!     server.run().await
+//! }
+//! ```
+//!
+//! Client — connect and call. Requests reuse the same connection.
+//!
+//! ```rust,no_run
+//! use wagonet::ClientTL;
 //!
 //! #[tokio::main]
 //! async fn main() -> wagonet::Result<()> {
 //!     let mut client = ClientTL::new("127.0.0.1:8080".to_string());
+//!
+//!     // Application-level keep-alive: a background task pings the server so an
+//!     // idle connection is not dropped by its `read_header` timeout. This is
+//!     // unrelated to OS-level TCP keep-alive, which is configured separately.
 //!     client.set_keep_alive(true).await;
-//!     client.set_timeout_config(TimeoutConfig {
-//!         keep_alive: Some(KeepAliveConfig {
-//!             time: std::time::Duration::from_secs(60),
-//!             interval: std::time::Duration::from_secs(15),
-//!         }),
-//!         ..Default::default()
-//!     }).await?;
 //!
 //!     let response = client.handle_message(1, b"hello").await?;
-//!     println!("Response: {:?}", response);
-//!     Ok(())
+//!     println!("Response: {}", String::from_utf8_lossy(&response));
+//!
+//!     client.disconnect().await
 //! }
 //! ```
+//!
+//! Timeouts, buffer limits and TLS are all configurable: see [`timeout_config`]
+//! for the per-connection deadlines and [`ClientTLS`] for the encrypted client.
+//! `README.md` documents the wire protocol, the status codes and the remaining
+//! examples.
 //!
 //! ## Minimum TLS environment
 //!
