@@ -1,0 +1,4 @@
+# Crypto donations only. The maintainer cannot receive fiat, so no GitHub
+# Sponsors / fiat platform is configured. This `custom` link powers the GitHub
+# "Sponsor" button and points straight at the crypto Support section in README.
+custom: ["https://github.com/ornicum/wagonet#support"]

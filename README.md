@@ -452,3 +452,58 @@ Licensed under either of
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
 
 at your option.
+
+## Support
+
+<details>
+<summary>Support wagonet development (crypto donations)</summary>
+
+If wagonet saves you time, consider supporting its development. Donations help
+cover maintenance and new features — any amount is appreciated.
+
+Use the copy button on an address block, or scan its QR code with your wallet app.
+
+**BTC**
+
+```
+bc1qxwza0dgz8hgkn7x3lkadc7kpydc0gqz9vdc0ny
+```
+
+![BTC QR](https://raw.githubusercontent.com/ornicum/wagonet/main/assets/donate/btc.png)
+
+**ETH / USDT / USDC (ERC-20)**
+
+```
+0xCDFfC3fe54401ebb498f71A37D8f11AD03fc3b1a
+```
+
+![ERC-20 QR](https://raw.githubusercontent.com/ornicum/wagonet/main/assets/donate/eth-erc20.png)
+
+**USDT (TRC-20)**
+
+```
+TEs1FDVUA1j2c63jQ67UuVaTYZMGYQwF2h
+```
+
+![USDT TRC-20 QR](https://raw.githubusercontent.com/ornicum/wagonet/main/assets/donate/usdt-trc20.png)
+
+**SOL**
+
+```
+GrokXv6weLcdxQP4yYce6Y3XgqNpkin5deW5J3v8gKbk
+```
+
+![SOL QR](https://raw.githubusercontent.com/ornicum/wagonet/main/assets/donate/sol.png)
+
+**TON**
+
+```
+UQAoypedV_5MGSdpaWkjmX4gUK1nXjcNmOtHI-SepML0Y65u
+```
+
+![TON QR](https://raw.githubusercontent.com/ornicum/wagonet/main/assets/donate/ton.png)
+
+Send funds **only on the network listed for each address** — a transfer on any
+other network may be permanently lost. Double-check the address before sending.
+
+</details>

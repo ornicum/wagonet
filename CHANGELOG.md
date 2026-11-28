@@ -30,6 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arguments it scans every published markdown file, so diagrams added later are
   covered without editing CI; internal working documents are excluded.
 - `.gitignore`: `node_modules/`, used only by the local diagram validator.
+- README: collapsible **Support** section at the bottom of the page with crypto
+  donation addresses (USDT TRC-20, ETH/USDT/USDC ERC-20, BTC, SOL, TON) and scannable
+  QR codes, collapsed by default. All addresses passed checksum verification and
+  every QR was round-trip decoded before publication.
+- `.github/FUNDING.yml`: crypto-only `custom` link to the README Support section,
+  enabling the GitHub **Sponsor** button without any fiat platform.
+- `assets/donate/`: QR code PNGs for the five donation addresses.
 
 ## [0.9.3] - 2026-11-28
 
