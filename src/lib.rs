@@ -1,6 +1,7 @@
 #![warn(missing_docs)]
 
-//! wagonet - High-performance async TCP/TLS transport library with custom protocol.
+//! wagonet - General-purpose async Rust library for request/response services
+//! over TCP/TLS with a compact binary protocol.
 //!
 //! ## Architecture
 //!

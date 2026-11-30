@@ -5,10 +5,15 @@
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Build Status](https://github.com/ornicum/wagonet/actions/workflows/ci.yml/badge.svg)](https://github.com/ornicum/wagonet/actions/workflows/ci.yml)
 
-wagonet is a **transport layer**, not a serialization framework. It replaces
-HTTP/2 in gRPC-style architectures with a lean request/response protocol over
-plain TCP or TLS; the payload format (protobuf via `prost`, `bincode`, raw
-bytes) is your choice. Two API levels:
+wagonet is a general-purpose async Rust library for building request/response
+services over TCP and TLS. A working server takes just a few lines of code —
+write a handler, start the server, much like Go's `net/http`. The payload can
+be anything: JSON, XML, plain text, protobuf, `bincode`, or raw bytes.
+wagonet speaks a compact binary protocol with receiver-driven flow control
+and handles the socket plumbing — connections, framing, timeouts, keep-alive,
+and graceful shutdown.
+
+Two API levels:
 
 - **High-level framework** — `Server` + `ProtocolCommandHandler`: implement one
   trait with business logic; the framework owns the accept loop, per-connection
@@ -24,6 +29,25 @@ wagonet = "0.9"
 > ⚠️ **Plain TCP is unencrypted.** `ClientTL` and `ServerTL` transmit all
 > commands, payloads, and statuses in the clear. Use `ClientTLS`/`ServerTLS`
 > for confidentiality and integrity on untrusted networks.
+
+## Why wagonet?
+
+- **General purpose.** wagonet moves bytes and doesn't care what they are:
+  JSON, XML, plain text, protobuf, `bincode`, or raw frames.
+- **A server in a few lines.** Implement one trait with your business logic,
+  hand it to `Server`, call `run()` — the framework owns the accept loop,
+  per-connection tasks, connection limits, and graceful shutdown:
+
+  ```rust
+  let mut server = Server::new("0.0.0.0:8080".to_string(), 10 * 1024 * 1024);
+  server.set_protocol_command_handler_factory(|| Box::new(MyHandler));
+  server.run().await
+  ```
+
+- **Lean gRPC-style transport when you want it.** You can replace the HTTP/2
+  layer of a gRPC-like architecture with a compact binary protocol directly
+  over TCP/TLS — no code generation, no mandatory IDL (see the
+  `prost_server`/`prost_client` examples). That is one use case among many.
 
 ## Features
 
@@ -121,7 +145,7 @@ async fn main() -> wagonet::Result<()> {
 
     let response = client.handle_message(1, b"hello").await?;
     println!("Response: {} bytes", response.len());
-    Ok()
+    Ok(())
 }
 ```
 
@@ -378,8 +402,9 @@ impl Server {
     pub async fn run(&mut self) -> Result<(), Box<dyn Error + Send + Sync>>
 }
 
-// Note in this section: `Result` is `wagonet::Result<T, wagonet::Error>`; the
-// two `Box<dyn Error>` signatures are legacy and tracked in `TODO.md`.
+// In this section, `Result` is `wagonet::Result<T>` (an alias for
+// `std::result::Result<T, wagonet::Error>`); the two `Box<dyn Error>`
+// signatures are legacy and tracked in `TODO.md`.
 
 #[async_trait]
 pub trait ProtocolCommandHandler: Send + Sync + 'static {
@@ -426,12 +451,14 @@ Protobuf payloads (`prost`):
 
 ```bash
 cargo test --all-targets
-# 6 test suites (75 tests passing):
+cargo test --doc
+# 5 test suites (75 passing, 1 ignored):
 # - Unit tests (src/lib.rs): 48 tests
 # - Framework tests: 18 tests
 # - Integration tests: 5 tests
 # - Keep-alive tests: 3 tests
 # - Backward-compat tests: 2 tests (1 ignored)
+# Doc-tests: 6 passing
 ```
 
 ## MSRV

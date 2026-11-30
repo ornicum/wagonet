@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-11-30
+
 ### Fixed
 
 - **Mermaid diagrams in `docs/architecture.md` failed to render on GitHub.**
@@ -20,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and `RetryNote[Note: ...; ...]`. Every label in that flowchart is now
     quoted, which is the form that tolerates parentheses, colons and
     semicolons.
+
+- README: fixed the TLS client Quick Start example (`Ok()` → `Ok(())`; the
+  old form does not compile) and corrected the Testing section: 5 binary
+  test suites with 75 passing + 1 ignored, plus 6 doc-tests (previously
+  claimed "6 test suites" while listing five and omitting doc-tests).
+  Counts verified against actual `cargo test --all-targets` / `cargo test --doc`
+  runs.
 
 ### Added
 
@@ -37,6 +46,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.github/FUNDING.yml`: crypto-only `custom` link to the README Support section,
   enabling the GitHub **Sponsor** button without any fiat platform.
 - `assets/donate/`: QR code PNGs for the five donation addresses.
+
+### Changed
+
+- README: reworked the opening and positioning. The page now presents
+  wagonet as a general-purpose async request/response library: any payload
+  (JSON, XML, plain text, protobuf, `bincode`, raw bytes), a high-level
+  server in a few lines of code (Go `net/http` style, with a minimal
+  three-line snippet). The gRPC comparison moved into "Why wagonet?" as one
+  optional use case — replacing the HTTP/2 layer with a lean binary
+  protocol — instead of leading the page or defining the library.
+- Crate description aligned with the new general-purpose positioning:
+  `Cargo.toml` and the crate-root rustdoc now read "General-purpose async
+  Rust library for request/response services over TCP/TLS with a compact
+  binary protocol" instead of "High-performance async TCP/TLS transport
+  library with custom protocol". This is the text shown on crates.io and
+  docs.rs.
 
 ## [0.9.3] - 2026-11-28
 
